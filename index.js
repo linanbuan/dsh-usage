@@ -169,34 +169,20 @@ const COMMANDCODE_PLAN_LABELS = {
  */
 
 /**
- * The ledger, its path and its last sync, kept for the lifetime of the process.
- *
- * The document itself is the durable state: everything the panel shows is a
- * merge of it, so restarting the Host never changes a number it has already
- * reported.
- *
- * @type {{
- *   path: string|undefined,
- *   ledger: any,
- *   warnings: string[],
- *   syncedAt: number,
- *   inFlight: Promise<any>|undefined,
- *   last: { sessions: number, read: number, skipped: number, gone: number, tookMs: number, warnings: string[] }|undefined,
- *   view: { at: number, value: any|undefined },
- * }}
+ * One runtime per Cordis mount. The ledger file is durable, while in-flight
+ * provider requests, credentials and responses belong to this host alone.
  */
-const ledgerRuntime = {
-  path: undefined,
-  ledger: undefined,
-  warnings: [],
-  syncedAt: 0,
-  inFlight: undefined,
-  last: undefined,
-  view: { at: -1, value: undefined },
+function createRuntime(host) {
+  return {
+    get persistence() { return host.get('sessionPersistence') },
+    get credentials() { return host.get('credentials') },
+    ledgerRuntime: {
+      path: undefined, ledger: undefined, warnings: [], syncedAt: 0,
+      inFlight: undefined, last: undefined, view: { at: -1, value: undefined },
+    },
+    quotaCache: { at: 0, value: undefined, inFlight: undefined },
+  }
 }
-
-/** Last provider quota snapshot, the instant it was produced, and its in-flight revalidation. */
-let quotaCache = { at: 0, value: undefined, inFlight: undefined }
 
 /**
  * Advance the ledger by one sync, joining a run already in flight.
@@ -205,10 +191,11 @@ let quotaCache = { at: 0, value: undefined, inFlight: undefined }
  * request — shares one promise, so a burst of reads can never fold the logs
  * twice or write the file twice at the same moment.
  *
+ * @param {any} ledgerRuntime state owned by this mount.
  * @param {any} persistence the sessionPersistence service.
  * @returns {Promise<any>} the ledger document after the sync.
  */
-function ensureLedgerSynced(persistence) {
+function ensureLedgerSynced(ledgerRuntime, persistence) {
   if (ledgerRuntime.inFlight !== undefined) return ledgerRuntime.inFlight
   const run = (async () => {
     if (ledgerRuntime.path === undefined) ledgerRuntime.path = resolveLedgerPath()
@@ -262,7 +249,7 @@ function unavailableUsage(reason = '本组合未挂载 sessionPersistence。') {
  *
  * @returns {any}
  */
-function ledgerReport() {
+function ledgerReport(ledgerRuntime) {
   const ledger = ledgerRuntime.ledger ?? emptyLedger()
   if (ledgerRuntime.view.at === ledger.updatedAt && ledgerRuntime.view.value !== undefined) {
     return ledgerRuntime.view.value
@@ -308,12 +295,12 @@ function ledgerReport() {
  * @returns {Promise<any>}
  */
 async function usageReport(ctx, force) {
-  const persistence = ctx.get('sessionPersistence')
+  const { persistence, ledgerRuntime } = ctx
   if (persistence === undefined) return unavailableUsage()
   const stale = ledgerRuntime.syncedAt === 0 || Date.now() - ledgerRuntime.syncedAt >= USAGE_TTL_MS
   if (force || stale) {
     try {
-      await ensureLedgerSynced(persistence)
+      await ensureLedgerSynced(ledgerRuntime, persistence)
     } catch (error) {
       ledgerRuntime.warnings = ledgerRuntime.warnings
         .concat(`账本同步失败：${String(error?.message ?? error)}`)
@@ -321,7 +308,7 @@ async function usageReport(ctx, force) {
     }
   }
   if (ledgerRuntime.ledger === undefined) return unavailableUsage('账本尚未建立，且会话日志无法读取。')
-  return ledgerReport()
+  return ledgerReport(ledgerRuntime)
 }
 
 // ---------------------------------------------------------------------------
@@ -339,7 +326,7 @@ async function usageReport(ctx, force) {
  * @returns {Promise<string|undefined>}
  */
 async function resolveKey(ctx, ref) {
-  const credentials = ctx.get('credentials')
+  const { credentials } = ctx
   if (credentials === undefined) return undefined
   try {
     const resolved = await credentials.resolve(ref)
@@ -828,7 +815,7 @@ async function fetchQuota(ctx) {
   // kept and labelled `stale`, with this round's failure message alongside them,
   // so the reader sees "slightly old numbers, and why" instead of an empty card.
   // Configuration states (no key, wrong key) are deliberately not carried over.
-  const previous = quotaCache.value?.providers ?? []
+  const previous = ctx.quotaCache.value?.providers ?? []
   for (const [index, provider] of providers.entries()) {
     if (provider.status !== 'error') continue
     const before = previous.find((entry) => entry.id === provider.id)
@@ -846,18 +833,17 @@ async function fetchQuota(ctx) {
  * @returns {Promise<any>|undefined} the in-flight promise, for a waiting caller.
  */
 function revalidateQuota(ctx) {
-  if (quotaCache.inFlight !== undefined) return quotaCache.inFlight
-  const pending = fetchQuota(ctx)
-    .then((value) => {
-      quotaCache = { at: Date.now(), value, inFlight: undefined }
+  const cache = ctx.quotaCache
+  if (cache.inFlight !== undefined) return cache.inFlight
+  cache.inFlight = fetchQuota(ctx)
+    .then(value => {
+      cache.at = Date.now()
+      cache.value = value
       return value
     })
-    .catch(() => {
-      quotaCache = { ...quotaCache, inFlight: undefined }
-      return quotaCache.value
-    })
-  quotaCache = { ...quotaCache, inFlight: pending }
-  return pending
+    .catch(() => cache.value)
+    .finally(() => { cache.inFlight = undefined })
+  return cache.inFlight
 }
 
 /**
@@ -875,6 +861,7 @@ function revalidateQuota(ctx) {
  * @returns {Promise<{ providers: any[], fetchedAt: number, durationMs?: number, refreshing: boolean }>}
  */
 async function collectQuota(ctx, options = {}) {
+  const { quotaCache } = ctx
   const age = Date.now() - quotaCache.at
   const fresh = quotaCache.value !== undefined && age < QUOTA_FRESH_MS
   if (!options.force && fresh) return { ...quotaCache.value, refreshing: false }
@@ -986,9 +973,11 @@ async function handleQuota(ctx, request) {
  * to block the first render has already happened by the time a human clicks.
  * The interval keeps that true without hammering the providers.
  *
- * @param {any} ctx
+ * @param {any} host
  */
-export function apply(ctx, config = {}) {
+export function apply(host, config = {}) {
+  const ctx = createRuntime(host)
+  const { ledgerRuntime } = ctx
   const configured = config?.syncIntervalMs
   const syncIntervalMs =
     typeof configured === 'number' && Number.isFinite(configured) && configured >= LEDGER_SYNC_MIN_MS
@@ -999,9 +988,9 @@ export function apply(ctx, config = {}) {
     ['/api/usage/quota', handleQuota, 'quota route'],
     ['/api/usage/report', handleReport, 'report route'],
   ]) {
-    ctx.effect(
+    host.effect(
       () =>
-        ctx.connection.fetch.register({
+        host.connection.fetch.register({
           path,
           methods: ['GET'],
           requestBody: 'buffered',
@@ -1011,13 +1000,13 @@ export function apply(ctx, config = {}) {
     )
   }
 
-  ctx.effect(() => {
+  host.effect(() => {
     let stopped = false
     /** Advance the ledger, ignoring a failure: the next tick retries. */
     const advance = () => {
-      const persistence = ctx.get('sessionPersistence')
+      const { persistence } = ctx
       if (persistence === undefined) return
-      ensureLedgerSynced(persistence).catch(() => {
+      ensureLedgerSynced(ledgerRuntime, persistence).catch(() => {
         /* a sync failure is surfaced in the payload's warnings, not thrown here */
       })
     }
@@ -1028,7 +1017,7 @@ export function apply(ctx, config = {}) {
         /* a warm-up failure is not a request failure */
       }
       try {
-        await collectQuota(ctx, { force: true, wait: true })
+        if (!stopped) await collectQuota(ctx, { force: true, wait: true })
       } catch {
         /* ditto */
       }

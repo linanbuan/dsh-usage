@@ -2,6 +2,10 @@
 
 [中文](README.md) | [English](README.en.md)
 
+**1.7.0 · DeepSeek Harness 0.4.0-alpha.1**
+
+Each host mount has separate ledger views, provider responses and in-flight requests. Reloading starts from the on-disk ledger and current credentials.
+
 > A **Usage** page inside the DeepSeek Harness (DSH) settings panel: token usage and
 > cache hits for today and all time, a six-month heatmap, and the quotas and reset
 > times of the APIs wired into this Harness. The cumulative ledger lives in the
@@ -12,7 +16,7 @@
 The plugin registers one `settings.section` named 用量 (Usage), placed directly below
 **Agent 预设** (Agent presets), with its own hand-drawn bar-chart glyph.
 
-## What's new (1.6.0)
+## Previous release (1.6.0)
 
 - The ledger now lives in the **per-user data directory** (Windows `%LOCALAPPDATA%\dsh-usage\`,
   macOS `~/Library/Application Support/dsh-usage/`, Linux `$XDG_DATA_HOME/dsh-usage/`): removing the plugin,

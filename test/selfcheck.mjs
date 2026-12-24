@@ -261,6 +261,19 @@ check(
   }),
 );
 
+// Another host must never serve this host's warm provider cache.
+const isolatedRoutes = [];
+host.apply({
+  effect: (register) => register(),
+  get: () => undefined,
+  connection: { fetch: { register(route) { isolatedRoutes.push(route); return () => {}; } } },
+});
+const isolatedQuota = await isolatedRoutes.find(route => route.path.endsWith('/quota'))
+  .fetch(new Request('http://localhost/api/usage/quota'));
+const isolated = await isolatedQuota.json();
+check('a second mount starts without the previous provider data',
+  isolated.quota.providers.length === 3 && isolated.quota.providers.every(p => p.status === 'no-key'));
+
 // A cached quota answer is served as-is with `refreshing:false`.
 const cachedResponse = await quotaRoute.fetch(new Request('http://127.0.0.1/api/usage/quota'));
 const cachedPayload = await cachedResponse.json();

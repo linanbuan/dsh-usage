@@ -2,6 +2,10 @@
 
 [中文](README.md) | [English](README.en.md)
 
+**1.7.0 · DeepSeek Harness 0.4.0-alpha.1**
+
+用量账本视图、额度结果和正在执行的查询按宿主实例隔离。重载插件后会重新读取本机账本与当前凭据，旧实例的额度结果不会带到新实例。
+
 > DeepSeek Harness (DSH) 设置面板里的 **用量** 页：当天与累计的 token 用量、缓存命中、
 > 近六个月的热力图，以及本 Harness 已接入 API 的额度与刷新时间。
 > 累计账本存在**每用户数据目录**，卸载插件或重装 DSH 都不会丢。
@@ -10,7 +14,7 @@
 
 插件注册在 `settings.section`，名为「用量」，排在 **Agent 预设** 下面，图标为自绘的三柱折线。
 
-## 最近更新（1.6.0）
+## 历史版本 1.6.0
 
 - 账本迁到**每用户数据目录**（Windows `%LOCALAPPDATA%\dsh-usage\`，macOS `~/Library/Application Support/dsh-usage/`，
   Linux `$XDG_DATA_HOME/dsh-usage/`）：卸载插件、卸载或重装 DSH 都不会删除，下次安装自动继承。
