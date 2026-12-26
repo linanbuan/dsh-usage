@@ -78,15 +78,37 @@ window.__ModuleLoader__.load({
         weekWord: '第 {n} 周',
         pickDay: '在上方的热力图里选一格，查看那一段的精确数字。',
         providerUsage: '按提供方',
-        quota: 'API 额度',
-        quotaHint: '额度与刷新时间来自各提供方的官方接口。',
+        quota: '订阅与用量',
+        quotaHint: '本机 token 按服务统计，包含历史会话。订阅额度由平台提供，按当前账户显示。',
+        quotaEmpty: '暂无已启用的服务。历史用量仍保留在账本中。',
+        statusLocal: '仅本机统计',
+        statusUnsupported: '暂无平台额度',
+        statusInactive: '已暂停查询',
+        statusUnavailable: '额度暂不可用',
+        tokenLimit: '密钥额度',
+        accountBalance: '账户剩余（平台单位）',
+        usdBalance: '账户余额 (USD)',
+        quotaDay: '订阅日额度',
+        quotaWeek: '订阅周额度',
+        quotaMonth: '订阅月额度',
+        windowDay: '每日窗口',
+        windowWeek: '每周窗口',
+        windowHours: '五小时窗口',
+        authHint: '当前密钥无法读取额度。更新密钥或点刷新后重试。',
+        inactiveHint: '订阅已停用或到期。恢复后点刷新重试。',
+        unsupportedHint: '平台未返回可识别的额度数据。',
+        checkHint: '仅查询该服务配置的 HTTPS 地址。',
+        checkQuota: '查询平台额度',
+        viewPlan: '前往 Step Plan 查看额度 ↗',
+        pausedCount: '已暂停或缺少密钥的服务（{n}）',
+        localToday: '本机今日 token',
+        localTotal: '本机累计 token',
         quotaLoading: '正在向提供方读取额度…',
         quotaRefreshing: '后台更新中',
         statusOk: '正常',
-        statusError: '读取失败',
         statusNoKey: '未配置密钥',
         statusStale: '上次成功的数据',
-        staleHint: '本次读取失败，以下数字来自',
+        staleHint: '平台额度更新于',
         used: '已用',
         cap: '上限',
         reset: '刷新时间',
@@ -148,15 +170,37 @@ window.__ModuleLoader__.load({
         weekWord: 'Week {n}',
         pickDay: 'Pick a cell in the heatmap above to see that stretch\u2019s exact figures.',
         providerUsage: 'By provider',
-        quota: 'API quotas',
-        quotaHint: 'Quotas and reset times come from each provider\u2019s own API.',
+        quota: 'Subscriptions and usage',
+        quotaHint: 'Local tokens include past sessions by provider. Platform quotas apply to the current account.',
+        quotaEmpty: 'No providers are active. The ledger still contains past usage.',
+        statusLocal: 'Local only',
+        statusUnsupported: 'No quota data',
+        statusInactive: 'Checks paused',
+        statusUnavailable: 'Quota unavailable',
+        tokenLimit: 'Key quota',
+        accountBalance: 'Account balance (provider units)',
+        usdBalance: 'Account balance (USD)',
+        quotaDay: 'Daily subscription quota',
+        quotaWeek: 'Weekly subscription quota',
+        quotaMonth: 'Monthly subscription quota',
+        windowDay: 'Daily limit',
+        windowWeek: 'Weekly limit',
+        windowHours: '5-hour limit',
+        authHint: 'This key cannot read quotas. Update it or select Refresh to retry.',
+        inactiveHint: 'Subscription inactive or expired. Select Refresh after renewal.',
+        unsupportedHint: 'The provider returned no recognized quota data.',
+        checkHint: 'Check compatible quota endpoints only at the HTTPS origin configured for this provider.',
+        checkQuota: 'Check platform quota',
+        viewPlan: 'View quota on Step Plan ↗',
+        pausedCount: 'Paused or missing a key ({n})',
+        localToday: 'Local tokens today',
+        localTotal: 'All local tokens',
         quotaLoading: 'Reading quotas from the providers…',
         quotaRefreshing: 'refreshing',
         statusOk: 'OK',
-        statusError: 'Failed',
         statusNoKey: 'No key',
         statusStale: 'Last good read',
-        staleHint: 'This read failed; the figures below are from',
+        staleHint: 'Platform quota last updated at',
         used: 'Used',
         cap: 'Cap',
         reset: 'Resets',
@@ -373,7 +417,7 @@ window.__ModuleLoader__.load({
       },
     }
 
-    /** First settled answer per route, so leaving and re-entering Settings is instant. */
+    /** Only local ledger results may survive a trip through the settings pages. */
     const responseCache = new Map()
 
     /**
@@ -386,18 +430,18 @@ window.__ModuleLoader__.load({
      * @param {{ path: string, legacy?: string, pick?: (body: any) => any }} route
      * @param {boolean} enabled
      * @param {number} pollMs auto-refresh interval; 0 disables it.
-     * @returns {[object, (force?: boolean) => void]}
+     * @returns {[object, (force?: boolean, check?: string) => void]}
      */
     function useApi(route, enabled, pollMs) {
       const path = route.path
       const [state, setState] = useState(() => {
-        const cached = responseCache.get(path)
+        const cached = route === ROUTES.quota ? undefined : responseCache.get(path)
         if (cached !== undefined) return cached
         return { status: enabled ? 'loading' : 'idle' }
       })
       const sequence = useRef(0)
       const load = useCallback(
-        (force) => {
+        (force, check) => {
           if (!enabled) {
             setState({ status: 'idle' })
             return
@@ -408,6 +452,10 @@ window.__ModuleLoader__.load({
           )
           const headers = { accept: 'application/json' }
           if (force === true) headers['x-usage-force'] = '1'
+          if (route === ROUTES.quota) {
+            headers['x-usage-async'] = '1'
+            if (check) headers['x-usage-check'] = encodeURIComponent(check)
+          }
           /** One request, parsed; a non-2xx answer is returned, not thrown. */
           const request = async (target) => {
             // The local half folds in tens of milliseconds and the remote half
@@ -439,24 +487,22 @@ window.__ModuleLoader__.load({
                 }
               }
               if (mine !== sequence.current) return
-              if (!response.ok || body === undefined) {
+              if (!response.ok || !body || body.ok === false) {
                 const failed = {
                   status: 'error',
                   code: `HTTP_${String(response.status)}`,
                   message: (body && body.message) || `HTTP ${String(response.status)}`,
                 }
-                responseCache.set(path, failed)
                 setState(failed)
                 return
               }
               const ready = { status: 'ready', body }
-              responseCache.set(path, ready)
+              if (route !== ROUTES.quota) responseCache.set(path, ready)
               setState(ready)
             })
             .catch((error) => {
               if (mine !== sequence.current) return
               const failed = { status: 'error', code: 'NETWORK', message: String(error?.message ?? error) }
-              responseCache.set(path, failed)
               setState(failed)
             })
         },
@@ -464,7 +510,7 @@ window.__ModuleLoader__.load({
       )
       useEffect(() => {
         if (!enabled) return undefined
-        if (responseCache.get(path) === undefined) load(false)
+        load(false)
         if (pollMs > 0) {
           // A plain GET: the Host revalidates in the background, so polling only
           // needs to pick the fresh answer up.
@@ -1439,6 +1485,11 @@ window.__ModuleLoader__.load({
     function QuotaWindow(props) {
       useLocaleVersion()
       const entry = props.window
+      const label = {
+        token: 'tokenLimit', keyQuota: 'tokenLimit', daily: 'quotaDay', weekly: 'quotaWeek', monthly: 'quotaMonth',
+        'rate-5h': 'windowHours', 'rate-1d': 'windowDay', 'rate-7d': 'windowWeek',
+        '5h': 'windowHours', '7d': 'windowWeek',
+      }[entry.id]
       const isPercent = entry.unit === 'percent'
       const usedText = isPercent ? percent(entry.used) : decimal(entry.used, 2)
       // A ratio window's "cap" is 100% by definition, so printing it beside the
@@ -1452,7 +1503,7 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'dsu-windowTop' },
-          h('span', { className: 'dsu-windowName' }, entry.label),
+          h('span', { className: 'dsu-windowName' }, label ? tr(label) : entry.label),
           h(
             'span',
             { className: entry.exceeded === true ? 'dsu-windowValue dsu-errText' : 'dsu-windowValue' },
@@ -1475,125 +1526,99 @@ window.__ModuleLoader__.load({
       )
     }
 
-    /**
-     * Drop a window that restates another one.
-     *
-     * Kimi's monthly code allowance is a per-model slice of its monthly total,
-     * and on a plan that spends them together both report the same ratio —
-     * printed twice they read as two different limits, and the total is the one
-     * worth keeping.
-     *
-     * A provider whose windows are genuinely different money (OpenCode Go's
-     * 5-hour / weekly / monthly allowances are three separate caps) keeps all
-     * of them even at the same percentage: at 0% on a quiet account, the three
-     * windows are three separate limits, not one, and each has its own reset.
-     *
-     * @param {any[]|undefined} windows
-     * @param {string|undefined} id the provider id, for the distinct-allowance case.
-     * @returns {any[]}
-     */
-    function dedupeWindows(windows, id) {
-      const list = (Array.isArray(windows) ? windows : []).filter(
-        (entry) => entry !== null && typeof entry === 'object',
-      )
-      const totals = list.filter((entry) => entry.id === 'monthTotal')
-      const seen = new Set()
-      const kept = []
-      for (const entry of list) {
-        if (entry.id === 'monthCode' && totals.some((total) => total.used === entry.used)) continue
-        if (entry.unit === 'percent' && id !== 'opencode-go') {
-          const key = `p:${String(entry.used)}`
-          if (seen.has(key)) continue
-          seen.add(key)
-        }
-        kept.push(entry)
-      }
-      return kept
+    // Two limits can both be at zero. Only Kimi's duplicate monthly slice
+    // restates the same allowance.
+    function dedupeWindows(windows) {
+      const list = (Array.isArray(windows) ? windows : []).filter(entry => entry && typeof entry === 'object')
+      const total = list.find(entry => entry.id === 'monthTotal')
+      return list.filter(entry => entry.id !== 'monthCode' || !total || entry.used !== total.used)
     }
 
-    /**
-     * The status pill for one provider card.
-     *
-     * `ok` is the only state that reads as healthy. A card whose read just failed
-     * but whose numbers were kept from the last good round is labelled as such
-     * rather than as a failure, because the numbers above it are still true.
-     *
-     * @param {any} provider
-     * @returns {{ className: string, label: string }}
-     */
+    function localUsage(provider, usage) {
+      if (usage?.available !== true) return undefined
+      const ids = new Set(provider.providerIds ?? [provider.id])
+      const sum = (bucket) => [...ids].reduce((value, id) => value + (bucket?.providers?.[id]?.total ?? 0), 0)
+      return { today: sum(usage.today), total: sum(usage.totals) }
+    }
+
     function providerPill(provider) {
       if (provider.stale === true) return { className: 'dsu-pill dsu-pillMuted', label: tr('statusStale') }
       if (provider.status === 'ok') return { className: 'dsu-pill dsu-pillOk', label: tr('statusOk') }
-      if (provider.status === 'no-key') return { className: 'dsu-pill', label: tr('statusNoKey') }
-      return { className: 'dsu-pill dsu-pillErr', label: tr('statusError') }
+      const label = {
+        'no-key': 'statusNoKey', local: 'statusLocal', unsupported: 'statusUnsupported',
+        inactive: 'statusInactive', loading: 'refreshing',
+      }[provider.status] ?? 'statusUnavailable'
+      return { className: 'dsu-pill dsu-pillMuted', label: tr(label) }
     }
 
-    /**
-     * One provider card.
-     *
-     * @param {{ provider: any, now: number }} props
-     */
     function QuotaCard(props) {
       useLocaleVersion()
-      const provider = props.provider
-      const ok = provider.status === 'ok'
-      const stale = provider.stale === true
+      const { provider, usage, onReload, now } = props
+      const local = localUsage(provider, usage)
       const pill = providerPill(provider)
+      const name = provider.displayName ?? provider.name
+      const hint = provider.stale ? tr('staleHint') + ' ' + stamp(provider.fetchedAt)
+        : provider.status === 'inactive' ? tr(provider.code === 'AUTH' ? 'authHint' : 'inactiveHint')
+          : provider.status === 'unsupported' ? tr('unsupportedHint')
+            : provider.canCheck && provider.status === 'local' ? tr('checkHint')
+              : undefined
       return h(
         'div',
-        { className: ok ? 'dsu-card' : 'dsu-card dsu-cardWarn' },
+        { className: 'dsu-card' },
         h(
           'div',
           { className: 'dsu-colHead' },
           h(
             'div',
             { className: 'dsu-colTitle' },
-            h('h3', { className: 'dsu-cardTitle' }, provider.displayName ?? provider.name),
-            h('span', { className: 'dsu-hint' }, provider.name),
+            h('h3', { className: 'dsu-cardTitle' }, name),
+            name === provider.name ? null : h('span', { className: 'dsu-hint' }, provider.name),
           ),
           h('span', { className: pill.className }, pill.label),
         ),
         provider.planName === undefined ? null : h('span', { className: 'dsu-pill dsu-pillPlan' }, provider.planName),
-        ok && !stale ? null : h('p', { className: 'dsu-hint' }, stale ? `${tr('staleHint')} ${stamp(provider.fetchedAt)}${provider.message === undefined ? '' : ` · ${provider.message}`}` : (provider.message ?? '')),
-        (provider.windows ?? []).map((entry) =>
-          h(QuotaWindow, { key: String(entry.id), window: entry, now: props.now }),
+        hint ? h('p', { className: 'dsu-hint' }, hint) : null,
+        dedupeWindows(provider.windows).map(entry =>
+          h(QuotaWindow, { key: String(entry.id), window: entry, now }),
         ),
-        (provider.extras ?? []).length === 0
-          ? null
-          : h(
-              'div',
-              { className: 'dsu-lines' },
-              ...(provider.extras ?? []).map((extra) =>
-                h(Line, {
-                  key: String(extra.label),
-                  label: extra.label,
-                  value:
-                    extra.unit === 'money'
-                      ? decimal(extra.value, 2)
-                      : extra.unit === 'percent'
-                        ? percent(extra.value)
-                        : plain(extra.value),
-                }),
-              ),
-            ),
+        (provider.extras ?? []).map(extra =>
+          h(Line, {
+            key: String(extra.label),
+            label: extra.labelKey ? tr(extra.labelKey) : extra.label,
+            value: extra.unit === 'money' ? decimal(extra.value, 2)
+              : extra.unit === 'percent' ? percent(extra.value) : plain(extra.value),
+          }),
+        ),
+        !local ? null : h(
+          'div', { className: 'dsu-providers' },
+          h(Line, { label: tr('localToday'), value: plain(local.today) }),
+          h(Line, { label: tr('localTotal'), value: plain(local.total) }),
+        ),
+        provider.dashboard === 'step-plan' ? h('a', {
+          className: 'dsu-dashboard', href: 'https://platform.stepfun.com/step-plan',
+          target: '_blank', rel: 'noopener noreferrer',
+        }, tr('viewPlan')) : null,
+        provider.canCheck && !['ok', 'loading'].includes(provider.status)
+          ? h('button', {
+              type: 'button', className: 'dsu-button', title: tr('checkHint'),
+              onClick: () => onReload(false, provider.id),
+            }, tr('checkQuota'))
+          : null,
       )
     }
 
-    /**
-     * The provider quota section.
-     *
-     * It owns its own request state, because the provider round trip is seconds
-     * while everything above it is milliseconds: the numbers render as soon as
-     * the local half arrives, and this section fills in behind them.
-     *
-     * @param {{ state: any, onReload: (force?: boolean) => void, now: number }} props
-     */
     function Quota(props) {
       useLocaleVersion()
-      const state = props.state
+      const { state, onReload, usage, now } = props
       const quota = state.status === 'ready' ? state.body?.quota : undefined
       const providers = quota?.providers ?? []
-      const refreshing = quota?.refreshing === true
+      const paused = provider => ['no-key', 'inactive'].includes(provider.status)
+      const hidden = providers.filter(paused)
+      const visible = providers.filter(provider => !paused(provider))
+      const grid = items => h(
+        'div', { className: 'dsu-providerGrid' },
+        items.map(provider => h(QuotaCard, { key: provider.id, provider, usage, now, onReload })),
+      )
       return h(
         'section',
         { className: 'dsu-section' },
@@ -1606,42 +1631,19 @@ window.__ModuleLoader__.load({
             h('h2', { className: 'dsu-h2' }, tr('quota')),
             h('span', { className: 'dsu-hint' }, tr('quotaHint')),
           ),
-          refreshing ? h('span', { className: 'dsu-pill dsu-pillMuted' }, tr('quotaRefreshing')) : null,
+          quota?.refreshing ? h('span', { className: 'dsu-pill dsu-pillMuted' }, tr('quotaRefreshing')) : null,
         ),
         state.status === 'error'
-          ? h(
-              'div',
-              { className: 'dsu-card dsu-cardWarn' },
-              h('p', { className: 'dsu-hint' }, `${tr('loadFailed')} ${state.code ?? ''} ${state.message ?? ''}`.trim()),
-              h(
-                'div',
-                { className: 'dsu-actions' },
-                h(
-                  'button',
-                  { type: 'button', className: 'dsu-button', onClick: () => props.onReload(true) },
-                  tr('retry'),
-                ),
-              ),
+          ? h('div', { className: 'dsu-actions' },
+              h('p', { className: 'dsu-hint' }, tr('statusUnavailable')),
+              h('button', { type: 'button', className: 'dsu-button', onClick: () => onReload(true) }, tr('retry')),
             )
-          : providers.length === 0
-            ? h(
-                'div',
-                { className: 'dsu-card' },
-                h('p', { className: 'dsu-hint' }, tr('quotaLoading')),
-                h('div', { className: 'dsu-skel' }),
-                h('div', { className: 'dsu-skel dsu-skelShort' }),
-              )
-            : h(
-                'div',
-                { className: 'dsu-providerGrid' },
-                providers.map((provider) =>
-                  h(QuotaCard, {
-                    key: String(provider.id),
-                    provider: { ...provider, windows: dedupeWindows(provider.windows, provider.id) },
-                    now: props.now,
-                  }),
-                ),
-              ),
+          : !quota ? h('p', { className: 'dsu-hint' }, tr('quotaLoading'))
+            : providers.length === 0 ? h('p', { className: 'dsu-hint' }, tr('quotaEmpty'))
+              : visible.length ? grid(visible) : null,
+        hidden.length ? h('details', { className: 'dsu-paused' },
+          h('summary', null, trn('pausedCount', hidden.length)), grid(hidden),
+        ) : null,
       )
     }
 
@@ -1689,7 +1691,7 @@ window.__ModuleLoader__.load({
           polls.current = 0
           return undefined
         }
-        if (polls.current >= 10) return undefined
+        if (polls.current >= 60) return undefined
         polls.current += 1
         const timer = setTimeout(() => reloadQuota(false), 1_500)
         return () => clearTimeout(timer)
@@ -1798,7 +1800,7 @@ window.__ModuleLoader__.load({
           onSelect: setSelected,
         }),
         h(SelectionDetail, { grain, point: selected, bucket: selectedBucket }),
-        h(Quota, { state: quotaState, onReload: reloadQuota, now }),
+        h(Quota, { state: quotaState, onReload: reloadQuota, usage, now }),
         h(
           'p',
           { className: 'dsu-foot' },
@@ -1964,7 +1966,11 @@ window.__ModuleLoader__.load({
 /* ── selected stretch ───────────────────────────────────────────────────── */
 .dsu-detailBody{display:flex;flex-wrap:wrap;align-items:flex-start;gap:12px 26px}
 /* ── provider quotas ────────────────────────────────────────────────────── */
-.dsu-providerGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(258px,1fr));gap:12px;align-items:start}
+.dsu-providerGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(258px,100%),1fr));gap:12px;align-items:start;overflow-wrap:anywhere}
+.dsu-providerGrid .dsu-colHead{flex-wrap:wrap;gap:6px}
+.dsu-paused summary{cursor:pointer;color:var(--dsw-alias-label-secondary,currentColor);font-size:12px}
+.dsu-paused[open] summary{margin-bottom:8px}
+.dsu-dashboard{color:var(--dsw-alias-brand-primary,currentColor);font-size:12px;align-self:flex-start}
 .dsu-bar{width:100%;height:6px;border-radius:999px;background:var(--dsw-alias-border-l1,rgba(128,128,128,.22));overflow:hidden}
 .dsu-barFill{display:block;height:100%;border-radius:999px;background:var(--dsw-alias-brand-primary,#3b6ef5);opacity:.85}
 .dsu-barOver{background:var(--dsw-alias-state-error-primary,#e5534b);opacity:.95}
@@ -2059,6 +2065,9 @@ button:has(.dsu-navItem)>svg{display:none}
      */
     exports.__internals = {
       Activity,
+      Quota,
+      dedupeWindows,
+      localUsage,
       SelectionDetail,
       StatStrip,
       addDays,

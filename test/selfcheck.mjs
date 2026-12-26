@@ -116,11 +116,7 @@ check('report is JSON with ok:true', payload.ok === true, JSON.stringify(payload
 check('usage degrades to available:false', payload.usage?.available === false);
 check('all-time totals are numeric zeros', payload.usage?.totals?.total === 0 && payload.usage?.totals?.cacheRead === 0);
 check('today bucket exists', typeof payload.usage?.today?.date === 'string');
-check(
-  'all three providers report no-key (never throw)',
-  (payload.quota?.providers ?? []).length === 3 &&
-    (payload.quota?.providers ?? []).every((provider) => provider.status === 'no-key'),
-);
+check('no active routes means no quota placeholders', payload.quota?.providers?.length === 0);
 check('a time zone is reported', typeof payload.timeZone === 'string' && payload.timeZone.length > 0);
 check(
   'no-cache header set',
@@ -153,6 +149,13 @@ services.sessionPersistence = {
     };
   },
 };
+const initialProviders = {
+  'kimi-coding': { apiKeyEnv: 'KIMI_CODING_API_KEY' },
+  'commandcode': { apiKeyEnv: 'COMMANDCODE_API_KEY' },
+  'opencode-go': { apiKeyEnv: 'OPENCODEGO_API_KEY' },
+};
+services.llm = { listProviders: () => Object.keys(initialProviders).map(id => ({ id, name: id })) };
+services.settings = { describe: () => [{ ns: 'llm-pi-ai', value: { providers: initialProviders } }] };
 services.credentials = {
   async resolve(ref) {
     return ref === 'KIMI_CODING_API_KEY'
@@ -272,7 +275,7 @@ const isolatedQuota = await isolatedRoutes.find(route => route.path.endsWith('/q
   .fetch(new Request('http://localhost/api/usage/quota'));
 const isolated = await isolatedQuota.json();
 check('a second mount starts without the previous provider data',
-  isolated.quota.providers.length === 3 && isolated.quota.providers.every(p => p.status === 'no-key'));
+  isolated.quota.providers.length === 0);
 
 // A cached quota answer is served as-is with `refreshing:false`.
 const cachedResponse = await quotaRoute.fetch(new Request('http://127.0.0.1/api/usage/quota'));
@@ -344,6 +347,164 @@ check(
   unconfigured?.status === 'no-key' && (unconfigured?.windows ?? []).length === 0,
   JSON.stringify({ status: unconfigured?.status, windows: unconfigured?.windows?.length }),
 );
+
+// Simulate the two catalog layouts (a profile dictionary and a separate row).
+// Nothing below touches an actual provider or reads credentials from disk.
+const routesInUse = {
+  'opencodego': { apiKeyEnv: 'OLD', baseURL: 'https://opencode.ai/zen/go' },
+  'opencode-go': { apiKeyEnv: 'NEW' },
+  'custom': { api: 'openai-responses', apiKeyEnv: 'CUSTOM', baseURL: 'https://example.invalid/v1' },
+  'other': { displayName: 'Local example', apiKeyEnv: 'OTHER' },
+  'disabled': { disabled: true, apiKeyEnv: 'OTHER' },
+};
+const refs = { NEW: 'test-shared', OLD: 'test-shared', CUSTOM: 'test-custom', OTHER: 'test-other' };
+const resolved = [];
+let redacted;
+services.credentials = { async resolve(ref) {
+  resolved.push(ref);
+  if (ref === 'THROWS') throw new Error('credential service down');
+  return { value: refs[ref] };
+} };
+services.llm = {
+  listProviders: () => Object.keys(routesInUse).map(id => ({ id, name: id })),
+  listConfigurableProviders: () => [
+    { provider: 'custom', settingsNs: 'row', settingsPath: [] },
+    { provider: 'opencode-go', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'opencode-go'],
+      defaultBaseURL: 'https://opencode.ai/zen/go/v1' },
+    { provider: 'dormant', settingsNs: 'row', settingsPath: [] },
+  ],
+};
+services.settings = { describe(options) {
+  redacted = options.redactSecrets;
+  return [{ ns: 'llm-pi-ai', value: { providers: routesInUse } }, { ns: 'row', value: routesInUse.custom }];
+} };
+const calls = [];
+const goBody = { usage: { rolling: { percent: 17 } } };
+let answer = () => Response.json(goBody);
+let secure = true;
+globalThis.fetch = async (url, options) => {
+  calls.push(url);
+  secure &&= options.redirect === 'error' && options.headers.authorization.startsWith('Bearer ');
+  return answer(url, options);
+};
+const query = async (headers = {}) => {
+  const res = await quotaRoute.fetch(new Request('http://localhost/api/usage/quota', { headers }));
+  const body = await res.json();
+  if (!body.ok) throw new Error('quota route did not return a snapshot');
+  return body.quota;
+};
+const cardById = (snapshot, id) => snapshot.providers.find(p => p.id === id);
+const goCard = q => cardById(q, 'opencode-go');
+const first = await query();
+check('only registered, enabled providers appear, including new custom providers without history',
+  redacted && first.providers.length === 3 && cardById(first, 'other')?.displayName === 'Local example' &&
+  cardById(first, 'custom')?.canCheck && cardById(first, 'custom').status === 'local');
+check('old and new aliases sharing a key use one request and one canonical card',
+  calls.length === 1 && goCard(first)?.providerIds.length === 2 && goCard(first)?.windows[0].used === 0.17);
+check('dormant and local routes do not resolve unrelated credentials',
+  !resolved.includes('OTHER') && !resolved.includes('OPENCODEGO_API_KEY'));
+refs.OLD = 'test-separate';
+const split = await query();
+check('two keys for one native service stay independent within the freshness period',
+  split.providers.length === 4 && calls.length === 2);
+delete routesInUse.opencodego;
+answer = () => Response.json({ error: { type: 'authentication_error', message: 'test-shared' }, ...goBody });
+const rejectedBody = goCard(await quotaNow());
+check('authorization errors in a successful HTTP response also hide cached numbers',
+  rejectedBody.status === 'inactive' && !rejectedBody.windows.length && !JSON.stringify(rejectedBody).includes('test-shared'));
+answer = () => Response.json(goBody);
+await quotaNow();
+answer = () => new Response('test-shared', { status: 403 });
+const revoked = await quotaNow();
+check('deleted route disappears and a rejected key clears stale quotas and provider response text',
+  !cardById(revoked, 'opencodego') && goCard(revoked)?.status === 'inactive' && !goCard(revoked)?.windows.length &&
+  !JSON.stringify(revoked).includes('test-shared'));
+const oldNow = Date.now;
+const countBefore = calls.length;
+try {
+  Date.now = () => oldNow() + 600000;
+  await query();
+  check('automatic polling skips a paused credential even after cache expiry', calls.length === countBefore);
+} finally {
+  Date.now = oldNow;
+}
+answer = () => Response.json(goBody);
+check('manual refresh can recover after renewal', goCard(await quotaNow())?.status === 'ok');
+refs.NEW = 'test-rotated';
+answer = () => new Response('down', { status: 503 });
+const switched = goCard(await query());
+check('a changed key cannot inherit the old account even on an upstream outage',
+  switched.status === 'unavailable' && !switched.stale && !switched.windows.length);
+routesInUse['opencode-go'].apiKeyEnv = 'THROWS';
+check('credential resolution failure is isolated to a single card', goCard(await query()).status === 'no-key');
+delete routesInUse['opencode-go'];
+routesInUse['kimi-coding'] = { apiKeyEnv: 'OTHER', baseURL: 'https://example.invalid/v1' };
+routesInUse['unsafe'] = { api: 'openai-completions', apiKeyEnv: 'OTHER', baseURL: 'http://example.invalid/v1' };
+const callsBefore = calls.length;
+const proxy = await query({ 'x-usage-check': 'unsafe' });
+check('a custom base overrides a familiar id and HTTP gateways never receive a quota request',
+  callsBefore === calls.length && cardById(proxy, 'kimi-coding').status === 'local' && !cardById(proxy, 'unsafe').canCheck);
+answer = url => url.endsWith('/v1/usage') ? new Response('', { status: 404 })
+  : Response.json({ data: { object: 'token_usage', name: 'test-custom', total_used: 25, total_granted: 100 } });
+const checkCustom = () => query({ 'x-usage-check': 'custom' });
+const gateway = await checkCustom();
+check('explicit gateway checks stay on the configured origin, normalize New API and omit raw account data',
+  calls.slice(-2).join(',') === 'https://example.invalid/v1/usage,https://example.invalid/api/usage/token/' &&
+  secure && cardById(gateway, 'custom').windows[0]?.used === 0.25 && !JSON.stringify(gateway).includes('test-custom'));
+refs.CUSTOM = 'test-replaced';
+const preSwitch = calls.length;
+check('gateway permission is not reused across a key change',
+  cardById(await query(), 'custom').status === 'local' && preSwitch === calls.length);
+answer = () => Response.json({ subscription: { daily_usage_usd: 1, daily_limit_usd: 2, weekly_usage_usd: 0, weekly_limit_usd: 0 },
+  rate_limits: [{ window: '5h', used: 2, limit: 10 }] });
+const gateway2 = cardById(await checkCustom(), 'custom');
+check('Sub2API windows and subscription limits use only explicit nonzero caps',
+  gateway2.windows.length === 2 && gateway2.windows[0].used === 0.2 && gateway2.windows[1].used === 0.5);
+answer = () => Response.json({ subscription: { expires_at: '2020-01-01T00:00:00Z' } });
+check('an expired subscription clears active windows', cardById(await quotaNow(), 'custom').status === 'inactive');
+answer = () => Response.json({});
+check('unrecognized responses do not create a false OK or a read error', cardById(await checkCustom(), 'custom').status === 'unsupported');
+delete routesInUse.custom;
+routesInUse.commandcode = { apiKeyEnv: 'OTHER', baseURL: 'https://api.commandcode.ai/provider/v1' };
+let subscriptionStatus = 'active';
+let periodEnd;
+answer = url => url.endsWith('/credits') ? Response.json({ windowLimits: { weekly: { used: 1, cap: 4 } } })
+  : url.endsWith('/subscriptions') ? Response.json({ data: { status: subscriptionStatus, currentPeriodEnd: periodEnd } })
+    : new Response('', { status: 503 });
+const partial = cardById(await query(), 'commandcode');
+check('an optional summary failure keeps valid Command Code windows', partial.status === 'ok' && partial.windows.length === 1);
+periodEnd = new Date(Date.now() + 30000).toISOString();
+subscriptionStatus = 'canceled';
+check('cancellation at period end preserves access until the paid period ends',
+  cardById(await quotaNow(), 'commandcode').status === 'ok');
+try {
+  Date.now = () => oldNow() + 31000;
+  check('expiry invalidates a cache hit before the normal refresh deadline',
+    cardById(await query(), 'commandcode').status === 'inactive');
+} finally {
+  Date.now = oldNow;
+}
+periodEnd = undefined;
+const retired = cardById(await quotaNow(), 'commandcode');
+check('a cancelled plan cannot retain stale credit windows', retired.status === 'inactive' && !retired.windows.length);
+delete routesInUse.commandcode;
+routesInUse['opencode-go'] = { apiKeyEnv: 'NEW' };
+let finishRead;
+answer = () => new Promise(resolve => { finishRead = () => resolve(Response.json(goBody)); });
+const pending = await query({ 'x-usage-async': '1' });
+check('the panel can render local cards while the provider request is still running',
+  pending.refreshing && goCard(pending).status === 'loading' && cardById(pending, 'other').status === 'local');
+refs.NEW = 'test-replacement';
+answer = () => new Response('denied', { status: 401 });
+await query();
+finishRead();
+await new Promise(resolve => setImmediate(resolve));
+const late = await query();
+check('a late response from a replaced account cannot restore the old quota',
+  goCard(late)?.status === 'inactive' && !goCard(late)?.windows.length);
+services.llm.listProviders = () => [];
+const emptyQuota = await query();
+check('removing all routes ignores residual credentials', !emptyQuota.providers.length && !emptyQuota.refreshing);
 
 globalThis.fetch = realFetch;
 void quotaElapsed;
@@ -1297,14 +1458,37 @@ check(
   source.includes('provider.stale === true') && source.includes('statusStale') && source.includes('staleHint'),
   'client.js no longer handles provider.stale',
 );
-// Contract tripwire: OpenCode Go's three windows are three separate caps that
-// read the same percentage on a quiet account, so the share-collapse rule must
-// be scoped to the provider, or a fresh account would render one window of three.
-check(
-  'client keeps opencode-go windows separate at equal shares',
-  source.includes("dedupeWindows(provider.windows, provider.id)") && source.includes("id !== 'opencode-go'"),
-  'client.js no longer scopes the identical-share collapse to the provider',
-);
+const { dedupeWindows, localUsage, Quota } = clientModule.__internals;
+const quiet = ['5h', '7d', 'monthTotal'].map(id => ({ id, used: 0, unit: 'percent' }));
+check('all independent windows remain visible with identical shares',
+  dedupeWindows(quiet).length === 3 && dedupeWindows([...quiet, { id: 'monthCode', used: 0 }]).length === 3);
+const mockLocal = {
+  available: true,
+  today: { providers: { old: { total: 3 }, another: { total: 15 } } },
+  totals: { providers: { old: { total: 5 }, next: { total: 7 } } },
+};
+const combined = localUsage({ providerIds: ['old', 'old', 'next'] }, mockLocal);
+check('local counters add each relevant provider id exactly once', combined.today === 3 && combined.total === 12);
+check('a new service starts at zero and an unavailable ledger stays unknown',
+  localUsage({ id: 'unused' }, mockLocal).total === 0 && localUsage({ id: 'unused' }) === undefined);
+const renderQuota = providers => Quota({
+  usage: mockLocal, now: Date.now(), state: { status: 'ready', body: { quota: { providers } } },
+});
+const expanded = node => {
+  if (Array.isArray(node)) return node.map(expanded).join(' ');
+  if (!node || typeof node !== 'object') return node ?? '';
+  if (typeof node.tag === 'function') return expanded(node.tag(node.props));
+  return expanded(node.props?.children);
+};
+check('real quota rows render a complete percentage and reset label',
+  expanded(renderQuota([goCard(first)])).includes('17.0%') && expanded(renderQuota([goCard(first)])).includes('五小时窗口'));
+check('empty provider list finishes loading', expanded(renderQuota([])).includes('暂无已启用的服务'));
+const textCards = expanded(renderQuota([
+  { id: 'old', name: 'Old', status: 'inactive', code: 'AUTH' },
+  { id: 'new', name: 'New', status: 'local', canCheck: true },
+]));
+check('the panel keeps paused cards quiet and offers an explicit compatible gateway check',
+  textCards.includes('已暂停查询') && textCards.includes('查询平台额度') && textCards.includes('本机累计') && !textCards.includes('读取失败'));
 
 // ---------------------------------------------------------------------------
 // C. Activity heatmap — the parts that fail silently

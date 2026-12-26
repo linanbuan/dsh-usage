@@ -2,7 +2,9 @@
 
 [中文](README.md) | [English](README.en.md)
 
-**1.7.1 · DeepSeek Harness 0.4.0-alpha.1**
+**1.8.0 · DeepSeek Harness 0.4.0-alpha.1**
+
+Usage discovers enabled DSH providers, shows local totals even without a quota API, and pauses checks for inactive subscriptions.
 
 A failed session listing preserves the last valid counts. With Archive Manager 2.1.1, pending usage is saved before deletion. A failed save leaves the session in place.
 
@@ -86,15 +88,24 @@ HMR. To switch it off, override the row in the profile's own `cordis.patch.yml`:
 | Overview strip | Today's usage, today's cache hits, all-time usage and cache hits (with the cache share of the prompt), the busiest day, and the current and longest run of days — plus a line naming when the ledger started, when it last synced, and what the logs still on disk add up to |
 | Where "all time" comes from | The cumulative figures come from a local ledger (next section) held in a per-user data directory that survives plugin removal and a DSH reinstall: a deleted session is no longer read, but the usage it already contributed never drops back out |
 | History heatmap | Six months, one cell per day — or per week after switching to **Weekly**. Deeper colour means more usage; hover a cell (or focus it from the keyboard) to float that day's or week's usage and cache hits; click one for the full detail below, and step the window with the arrows |
-| API quotas | `kimi-coding` (5-hour window, monthly total), `commandcode` (5-hour, weekly, monthly) and `opencode-go` (rolling 5-hour, weekly, monthly) used share and reset times |
+| Subscriptions and usage | Local tokens by provider, available platform quotas and reset times |
 
 Token counts are always shown as **complete integers** — never abbreviated to `K` / `M` / `B`.
 
+## Subscriptions and usage
+
+Open **Settings → Usage** to see the providers currently enabled in DSH, including newly added ones with no recorded sessions. Each card shows today's and all-time local tokens for that provider across accounts. Removing or disabling a provider removes its card and preserves its history in the ledger and heatmap.
+
+- Kimi for Coding, Command Code and OpenCode Go use the credential references configured in DSH. Aliases of the same service sharing a key use one request and one card. Different keys have separate cards.
+- For a custom OpenAI Completions or Responses provider with an HTTPS base URL at the root path `/v1`, choose **Check platform quota**. The plugin checks [Sub2API](https://github.com/Wei-Shaw/sub2api/blob/main/backend/internal/handler/gateway_handler.go) at `/v1/usage`. If the route is missing or returns non-JSON, it tries [New API](https://github.com/QuantumNous/new-api/blob/main/controller/token.go) at `/api/usage/token/` on the same origin. Redirects are blocked. Successful checks enable automatic updates for this run. Choose the button again after restarting, removing the route or changing its key.
+- Other providers show local usage. The Step Plan card links to the [provider dashboard](https://platform.stepfun.com/step-plan). Local tokens are never converted into an estimated plan balance.
+- Missing credentials, authorization failures and inactive subscriptions clear previous quotas and pause checks. Expand the paused group to see details. After renewal choose **Refresh** or **Check platform quota**. Temporary network failures, rate limits and server errors can retain the last successful reading for the same key, with its timestamp.
+
 `commandcode` is reported as a **percentage**, never as an amount: each of its models has its own dollar cap, so the same "US$48 left" buys a different amount of work per model and the figure is not comparable. The share of a window already spent is, so that is all the panel reports. The billing-period allowance is derived on the spot from **spent + remaining** (true for any plan), falling back to the published price table only when the API withholds the remaining figure; `kimi-coding` returns ratios itself and is unchanged.
 
-`opencode-go` reads `https://opencode.ai/zen/go/v1/usage`, which answers with each window's `percent` and `resetsAt` directly, so those are shown as they come. Its three windows are three separate caps (by the plan's own accounting: 5-hour = 20% of the monthly limit, weekly = 50%, monthly = 100%), so they stay three rows even on a quiet account where all three read 0% — equal percentages here are not a restatement of one limit. The credential reference is `OPENCODEGO_API_KEY`; the endpoint reports no plan (Go / Go Plus), so the card shows no plan row.
+`opencode-go` reads `https://opencode.ai/zen/go/v1/usage`, which answers with each window's `percent` and `resetsAt` directly, so those are shown as they come. Its three windows are three separate caps (by the plan's own accounting: 5-hour = 20% of the monthly limit, weekly = 50%, monthly = 100%), so they stay three rows even on a quiet account where all three read 0% — equal percentages here are not a restatement of one limit. The endpoint omits the plan name, so the card leaves it out.
 
-![API quotas](docs/panel-quota.png)
+![Subscriptions and usage](docs/panel-quota.png)
 
 ## Cumulative usage and the ledger
 
@@ -198,9 +209,7 @@ Therefore:
 
 - the strip and the heatmap paint as soon as the local data arrives, and the quota
   section fills in behind them;
-- all five provider requests go out **concurrently** (it used to be two serialized
-  groups — kimi, then command code — which paid the round trip twice; `opencode-go`
-  joined later and is concurrent as well);
+- provider requests run concurrently and the panel displays local totals while they run.
 - a quota answer is served as-is while it is under 90 seconds old, and once stale it is
   returned immediately while a background refresh runs (`refreshing` tells the page to
   come back for the fresh answer);
@@ -210,13 +219,7 @@ Therefore:
   (149 sessions: 2 ms of syncing, 49 ms for the whole request) and reads only the new tail
   when one grows.
 
-Network jitter never becomes a red card: each read gets its own **20-second** deadline and
-one **retry** when it times out or the socket drops (both requests are idempotent GETs),
-and when two rounds in a row fail, **the last good numbers stay** and are labelled with the
-time they came from plus why this round failed, instead of blanking the card. That is not
-theory — this machine's path to `api.commandcode.ai` is normally 230-900 ms, yet produced a
-10.5 s connect timeout and a 9.4 s response in a single afternoon, and the old 8-second
-deadline is exactly what turned the card into "the provider did not answer in time".
+Each request has a **20-second** deadline and retries once on timeout or disconnect. A slow provider leaves the other cards accessible.
 
 ![Dark theme](docs/panel-dark.png)
 
@@ -238,6 +241,7 @@ package.json       bundle manifest (dsh.bundle.patch + dsh.client)
 cordis.patch.yml   one insert row: mounts the host half
 index.js           host half: /api/usage/usage, /api/usage/quota, /api/usage/report
 client.js          browser half: the settings.section page (build-free lazy CJS bundle)
+lib/providers.js   provider discovery, endpoint matching, credential isolation and aliases
 lib/ledger.js      the incremental ledger: fold, sync, merge, atomic read/write, path
                    resolution and inheritance of the old ledgers
 tools/seed-ledger.mjs  build the ledger, or backfill it from a backup, without Harness
@@ -255,9 +259,8 @@ test/preview.mjs   static preview: renders the real component tree to HTML
 ## Privacy
 
 - Provider API keys are resolved from the Harness credential store and **stay on the
-  host**; the browser only ever receives upstream response bodies.
-- Quotas come from each provider's own public API; no third-party CLI's private files
-  and no browser cookies are read.
+  host**. The browser receives only selected usage figures and status.
+- The plugin queries each provider directly. It never reads third-party CLI files or browser cookies.
 - This repository contains no keys, account identifiers, or machine-specific paths.
 
 ## Self-check
@@ -266,13 +269,10 @@ test/preview.mjs   static preview: renders the real component tree to HTML
 node test/selfcheck.mjs      # or pnpm test
 ```
 
-It loads both halves the way the plugin systems do, activates them against stub
-contexts, and exercises all three routes offline: export forms, route shape and path
-uniqueness, the no-credential degraded response, the token accounting, the provider
-parsers, that one timeout really does cost exactly one retry, that two failed rounds keep
-the previous good numbers and their failure reason, that a configuration change (a removed
-key) is never papered over with old numbers, that the five requests really do overlap, that
-the local half touches no network, and the section's id / order / label / component type.
+The offline suite activates the host and client with simulated services and exercises all three routes.
+It checks provider discovery, aliases, credential changes, subscription expiry, optional gateway
+queries and overlapping requests. It also verifies timeout retries and the conditions for reusing
+a previous quota. The local route runs without network access.
 A separate ledger section asserts the whole "credit only grows" contract: bootstrap equals a
 full fold, an unchanged session is never opened, growth is credited exactly once, a deletion
 never lowers the total, a restored session resumes from its offset, a shorter or reordered log

@@ -18,8 +18,8 @@
  * Everything privileged stays on this side: session logs are read through the
  * Host's own `sessionPersistence` service (never by re-implementing the
  * compressed on-disk format), and provider API keys are resolved from the
- * harness credential store and never cross to the browser — only the upstream
- * response bodies do.
+ * harness credential store and never cross to the browser — only the normalized
+ * usage figures and status reach the panel.
  *
  * Token accounting mirrors `@deepseek-ai/dsh-token-meter`: a billed attempt's
  * `inputTokens` is its UNCACHED prompt, so the total is
@@ -39,6 +39,7 @@
  * @module @local/dsh-usage
  */
 
+import { discoverProviders } from './lib/providers.js'
 import {
   emptyBucket,
   emptyLedger,
@@ -107,27 +108,6 @@ const LEDGER_SYNC_MS = 10 * 60_000
 /** Floor for a configured cadence, so a typo cannot turn into a log storm. */
 const LEDGER_SYNC_MIN_MS = 60_000
 
-/** Kimi for Coding (managed) usage endpoint — the one its own CLI reads. */
-const KIMI_USAGE_URL = 'https://api.kimi.com/coding/v1/usages'
-
-/** Command Code public API origin. */
-const COMMANDCODE_BASE = 'https://api.commandcode.ai'
-
-/**
- * OpenCode Go usage endpoint — the one its own web console reads.
- *
- * The plan meters every model in dollars against that model's own monthly
- * limit, so the ratio the endpoint reports is account-wide; the three windows
- * it returns (the rolling 5-hour one, the weekly one and the billing month)
- * are the ones shown as 额度.
- */
-const OPENCODE_GO_USAGE_URL = 'https://opencode.ai/zen/go/v1/usage'
-
-/** Credential references resolved from the harness credential store. */
-const KIMI_KEY_REF = 'KIMI_CODING_API_KEY'
-const COMMANDCODE_KEY_REF = 'COMMANDCODE_API_KEY'
-const OPENCODE_GO_KEY_REF = 'OPENCODEGO_API_KEY'
-
 /** Monthly credit allowance per Command Code plan id (public pricing table). */
 const COMMANDCODE_PLAN_TOTALS = {
   'individual-go': 10,
@@ -177,12 +157,12 @@ const COMMANDCODE_PLAN_LABELS = {
 function createRuntime(host) {
   return {
     get persistence() { return host.get('sessionPersistence') },
-    get credentials() { return host.get('credentials') },
+    host,
     ledgerRuntime: {
       path: undefined, ledger: undefined, warnings: [], syncedAt: 0,
       inFlight: undefined, tail: Promise.resolve(), last: undefined, view: { at: -1, value: undefined },
     },
-    quotaCache: { at: 0, value: undefined, inFlight: undefined },
+    quotaCache: { entries: new Map(), discovery: Promise.resolve() },
   }
 }
 
@@ -370,69 +350,41 @@ async function usageReport(ctx, force) {
 // ---------------------------------------------------------------------------
 
 /**
- * Read one API key from the harness credential store.
- *
- * Resolution runs per request, so a key saved through the GUI or written into
- * `~/.dsh/.credentials.yaml` takes effect without a restart.
- *
- * @param {any} ctx host plugin context.
- * @param {string} ref credential reference.
- * @returns {Promise<string|undefined>}
- */
-async function resolveKey(ctx, ref) {
-  const { credentials } = ctx
-  if (credentials === undefined) return undefined
-  try {
-    const resolved = await credentials.resolve(ref)
-    const value = resolved?.value
-    return typeof value === 'string' && value.length > 0 ? value : undefined
-  } catch {
-    return undefined
-  }
-}
-
-/**
  * One authenticated JSON GET against a provider API.
  *
  * @param {string} url
  * @param {string} key
  * @param {AbortSignal} signal
- * @returns {Promise<{ ok: true, body: any } | { ok: false, code: string, message: string }>}
+ * @returns {Promise<{ ok: true, body: any } | { ok: false, code: string, message?: string, status?: number }>}
  */
 async function getJson(url, key, signal) {
-  let response
+  let response, text
   try {
     response = await fetch(url, {
       headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
+      redirect: 'error',
       signal,
     })
+    if (response.ok) text = await response.text()
+    else await response.body?.cancel().catch(() => {})
   } catch (error) {
     const name = error?.name
     if (name === 'AbortError' || name === 'TimeoutError') {
       return { ok: false, code: 'TIMEOUT', message: '提供方未在时限内应答。' }
     }
-    return { ok: false, code: 'NETWORK', message: String(error?.message ?? error) }
-  }
-  const text = await response.text().catch(() => '')
-  let body
-  try {
-    body = text === '' ? undefined : JSON.parse(text)
-  } catch {
-    body = undefined
+    return { ok: false, code: 'NETWORK', message: '提供方暂时无法连接。' }
   }
   if (!response.ok) {
-    const detail = body?.error?.message ?? body?.message ?? text.slice(0, 200)
-    const code =
-      response.status === 401 || response.status === 403
-        ? 'AUTH'
-        : response.status === 429
-          ? 'RATE_LIMIT'
-          : response.status >= 500
-            ? 'SERVER'
-            : 'UPSTREAM'
-    return { ok: false, code, message: `HTTP ${String(response.status)} ${String(detail)}`.trim() }
+    const status = response.status
+    const code = [401, 403].includes(status) ? 'AUTH'
+      : status === 402 ? 'INACTIVE'
+        : status === 429 ? 'RATE_LIMIT'
+          : status >= 500 ? 'SERVER' : 'UPSTREAM'
+    return { ok: false, code, status, message: 'HTTP ' + status }
   }
-  if (body === undefined) return { ok: false, code: 'UPSTREAM', message: '提供方返回了非 JSON 响应。' }
+  let body
+  try { body = JSON.parse(text) } catch { return { ok: false, code: 'FORMAT' } }
+  if (!body || typeof body !== 'object') return { ok: false, code: 'FORMAT' }
   return { ok: true, body }
 }
 
@@ -604,7 +556,7 @@ function parseCommandCode(credits, subscription, summary) {
   window(limits.fiveHour, '5h', '五小时窗口')
   window(limits.weekly, '7d', '每周窗口')
 
-  const planId = typeof subscription?.planId === 'string' ? subscription.planId : undefined
+  const planId = typeof subscription?.planId === 'string' && Object.hasOwn(COMMANDCODE_PLAN_LABELS, subscription?.planId) ? subscription.planId : undefined
   const planCap = planId === undefined ? undefined : COMMANDCODE_PLAN_TOTALS[planId]
   const periodUsed = finite(summary?.totalMonthlyCredits)
   const remaining = finite(credits?.credits?.monthlyCredits)
@@ -698,8 +650,7 @@ function parseOpenCodeGo(body) {
  * One provider read, retried once when the attempt timed out or the socket died.
  *
  * Each attempt gets its own deadline: sharing one signal would spend the second
- * attempt on an already-expired signal. Every read here is a plain GET (or a
- * body-less POST), so repeating one cannot double-count anything.
+ * attempt on an already-expired signal. All reads here are idempotent GETs.
  *
  * @param {() => Promise<any>} read
  * @returns {Promise<any>}
@@ -725,210 +676,198 @@ function readJson(url, key) {
   return readWithRetry(() => getJson(url, key, AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)))
 }
 
-/**
- * Ask every provider, all in flight at once.
- *
- * The calls used to be two serialized groups (kimi, then command code's three),
- * which on this machine meant paying the provider round-trip latency twice —
- * measured at 8s cold for one panel open. One `Promise.all` over all five
- * requests pays it once, and the three command-code reads of one account share
- * that single round trip.
- *
- * @param {any} ctx
- * @returns {Promise<{ providers: any[], fetchedAt: number, durationMs: number }>}
- */
-async function fetchQuota(ctx) {
-  const startedAt = Date.now()
-  const [kimiKey, commandCodeKey, openCodeGoKey] = await Promise.all([
-    resolveKey(ctx, KIMI_KEY_REF),
-    resolveKey(ctx, COMMANDCODE_KEY_REF),
-    resolveKey(ctx, OPENCODE_GO_KEY_REF),
-  ])
-  const [kimiResult, credits, subscription, summary, openCodeGoResult] = await Promise.all([
-    kimiKey === undefined ? undefined : readJson(KIMI_USAGE_URL, kimiKey),
-    commandCodeKey === undefined ? undefined : readJson(`${COMMANDCODE_BASE}/alpha/billing/credits`, commandCodeKey),
-    commandCodeKey === undefined ? undefined : readJson(`${COMMANDCODE_BASE}/alpha/billing/subscriptions`, commandCodeKey),
-    commandCodeKey === undefined ? undefined : readJson(`${COMMANDCODE_BASE}/alpha/usage/summary`, commandCodeKey),
-    openCodeGoKey === undefined ? undefined : readJson(OPENCODE_GO_USAGE_URL, openCodeGoKey),
-  ])
-  const providers = []
+function expiresAt(value) {
+  const numeric = finite(value)
+  if (numeric === undefined) return instant(value)
+  if (numeric > 0) return numeric < 1e12 ? numeric * 1000 : numeric
+}
 
-  if (kimiResult === undefined) {
-    providers.push({
-      id: 'kimi-coding',
-      name: 'kimi-coding',
-      displayName: 'Kimi for Coding',
-      status: 'no-key',
-      message: '未在凭据库中找到 KIMI_CODING_API_KEY。',
-      windows: [],
-      extras: [],
-    })
-  } else if (kimiResult.ok) {
-    const parsed = parseKimiUsage(kimiResult.body)
-    providers.push({
-      id: 'kimi-coding',
-      name: 'kimi-coding',
-      displayName: 'Kimi for Coding',
-      status: 'ok',
-      windows: parsed.windows,
-      extras: parsed.extras,
-      fetchedAt: Date.now(),
-    })
-  } else {
-    providers.push({
-      id: 'kimi-coding',
-      name: 'kimi-coding',
-      displayName: 'Kimi for Coding',
-      status: 'error',
-      message: kimiResult.message,
-      code: kimiResult.code,
-      windows: [],
-      extras: [],
-    })
-  }
+function canceled(plan) {
+  return ['canceled', 'cancelled'].includes(String(plan?.status ?? '').toLowerCase())
+}
 
-  if (credits === undefined) {
-    providers.push({
-      id: 'commandcode',
-      name: 'commandcode',
-      displayName: 'Command Code',
-      status: 'no-key',
-      message: '未在凭据库中找到 COMMANDCODE_API_KEY。',
-      windows: [],
-      extras: [],
-    })
-  } else {
-    const failed = [credits, subscription, summary].find((entry) => entry !== undefined && !entry.ok)
-    if (failed !== undefined && failed.ok === false) {
-      providers.push({
-        id: 'commandcode',
-        name: 'commandcode',
-        displayName: 'Command Code',
-        status: 'error',
-        message: failed.message,
-        code: failed.code,
-        windows: [],
-        extras: [],
-      })
-    } else {
-      const parsed = parseCommandCode(
-        credits.ok ? credits.body : undefined,
-        subscription?.ok === true ? subscription.body?.data : undefined,
-        summary?.ok === true ? summary.body : undefined,
-      )
-      providers.push({
-        id: 'commandcode',
-        name: 'commandcode',
-        displayName: 'Command Code',
-        status: 'ok',
-        plan: parsed.plan,
-        planName: parsed.planName,
-        windows: parsed.windows,
-        extras: parsed.extras,
-        fetchedAt: Date.now(),
-      })
+function inactive(plan) {
+  const status = String(plan?.status ?? '').toLowerCase()
+  if (['inactive', 'disabled', 'expired', 'revoked', 'terminated', 'suspended'].includes(status)) return true
+  if (plan?.active === false || plan?.isValid === false) return true
+  if (expiresAt(plan?.expires_at ?? plan?.expiresAt) <= Date.now()) return true
+  return canceled(plan) && !(expiresAt(plan.currentPeriodEnd) > Date.now())
+}
+
+// Sub2API and New API use different units. Only calculate a ratio when the
+// same response supplies both operands. A wallet balance is not a plan limit.
+const RATE_WINDOWS = new Map([['5h', '五小时窗口'], ['1d', '每日窗口'], ['7d', '每周窗口']])
+
+function parseGateway(body) {
+  const windows = []
+  const add = (id, label, used, cap, resetAt) => {
+    const ratio = share(finite(used), finite(cap))
+    if (ratio !== undefined) {
+      windows.push({ id, label, unit: 'percent', used: ratio, cap: 1, resetAt: instant(resetAt), exceeded: ratio >= 1 })
     }
   }
+  const extras = []
+  const token = body.data
+  if (token?.object === 'token_usage' || (token?.total_granted != null && token?.total_used != null)) {
+    if (inactive(token)) return { status: 'inactive' }
+    if (token.unlimited_quota !== true) add('token', '密钥额度', token.total_used, token.total_granted)
+    const left = finite(token.user_quota?.total_available)
+    if (left !== undefined) extras.push({ label: '账户剩余（平台单位）', labelKey: 'accountBalance', value: left, unit: 'count' })
+    return { windows, extras, expiresAt: expiresAt(token.expires_at) }
+  }
+  const sub = body.subscription
+  add('keyQuota', '密钥额度', body.quota?.used, body.quota?.limit)
+  if (Array.isArray(body.rate_limits)) {
+    for (const limit of body.rate_limits) {
+      const label = RATE_WINDOWS.get(limit?.window)
+      if (label) add('rate-' + limit.window, label, limit.used, limit.limit, limit.reset_at)
+    }
+  }
+  add('daily', '订阅日额度', sub?.daily_usage_usd, sub?.daily_limit_usd)
+  add('weekly', '订阅周额度', sub?.weekly_usage_usd, sub?.weekly_limit_usd)
+  add('monthly', '订阅月额度', sub?.monthly_usage_usd, sub?.monthly_limit_usd)
+  const balance = finite(body.balance)
+  if (body.unit === 'USD' && balance !== undefined) extras.push({ label: '账户余额 (USD)', labelKey: 'usdBalance', value: balance, unit: 'money' })
+  return { windows, extras, expiresAt: expiresAt(sub?.expires_at ?? body.expires_at) }
+}
 
-  if (openCodeGoResult === undefined) {
-    providers.push({
-      id: 'opencode-go',
-      name: 'opencode-go',
-      displayName: 'OpenCode Go',
-      status: 'no-key',
-      message: '未在凭据库中找到 OPENCODEGO_API_KEY。',
-      windows: [],
-      extras: [],
+function failure(result, previous) {
+  const { code, message } = result
+  if (code === 'AUTH' || code === 'INACTIVE') return { status: 'inactive', code }
+  if (!['TIMEOUT', 'NETWORK', 'SERVER', 'RATE_LIMIT'].includes(code)) return { status: 'unsupported' }
+  if (previous?.status === 'ok') return { ...previous, stale: true, code, message }
+  return { status: 'unavailable', code, message }
+}
+
+// Some providers report authorization and subscription failures in a 200 body.
+function rejection(body) {
+  const code = String(body?.error?.code ?? body?.error?.type ?? body?.code ?? '').toLowerCase()
+  if (['401', '403', 'invalid_api_key', 'unauthorized', 'authentication_error'].includes(code)) {
+    return { status: 'inactive', code: 'AUTH' }
+  }
+  if (['402', 'subscription_expired', 'no_subscription', 'subscription_inactive'].includes(code) ||
+      inactive(body) || inactive(body?.subscription)) return { status: 'inactive' }
+}
+
+function parsedQuota(parsed) {
+  if (parsed.status === 'inactive') return parsed
+  if (!parsed.windows?.length && !parsed.extras?.length) return { status: 'unsupported' }
+  return { ...parsed, status: 'ok', fetchedAt: Date.now() }
+}
+
+async function fetchProvider(source, entry) {
+  const { adapter: { kind, url }, key } = source
+  if (kind === 'commandcode') {
+    const [credits, subscription, summary] = await Promise.all([
+      readJson(url + '/alpha/billing/credits', key),
+      readJson(url + '/alpha/billing/subscriptions', key),
+      readJson(url + '/alpha/usage/summary', key),
+    ])
+    const plan = subscription.body?.data
+    const denied = [credits, subscription].find(item => ['AUTH', 'INACTIVE'].includes(item.code))
+    if (denied) return failure(denied, entry.value)
+    const rejected = rejection(subscription.body) ?? rejection(credits.body) ?? rejection(plan)
+    if (rejected) return rejected
+    if (subscription.body?.success === true && plan === null) return { status: 'inactive' }
+    if (!credits.ok) return failure(credits, entry.value)
+    if (credits.body.error || credits.body.success === false) return { status: 'unsupported' }
+    // Summary and plan metadata are optional. A missing summary must not
+    // suppress usable rolling limits from the primary billing API.
+    return parsedQuota({
+      ...parseCommandCode(credits.body, plan, summary.body),
+      expiresAt: expiresAt(plan?.expiresAt ?? plan?.expires_at ?? (canceled(plan) ? plan.currentPeriodEnd : undefined)),
     })
-  } else if (openCodeGoResult.ok) {
-    const parsed = parseOpenCodeGo(openCodeGoResult.body)
-    providers.push({
-      id: 'opencode-go',
-      name: 'opencode-go',
-      displayName: 'OpenCode Go',
-      status: 'ok',
-      windows: parsed.windows,
-      extras: [],
-      fetchedAt: Date.now(),
-    })
+  }
+  let result
+  let path
+  if (kind === 'gateway') {
+    path = entry.path ?? '/v1/usage'
+    result = await readJson(url + path, key)
+    if (!entry.path && ([404, 405].includes(result.status) || result.code === 'FORMAT')) {
+      path = '/api/usage/token/'
+      result = await readJson(url + path, key)
+    }
   } else {
-    providers.push({
-      id: 'opencode-go',
-      name: 'opencode-go',
-      displayName: 'OpenCode Go',
-      status: 'error',
-      message: openCodeGoResult.message,
-      code: openCodeGoResult.code,
-      windows: [],
-      extras: [],
-    })
+    result = await readJson(url, key)
   }
-
-  // A provider blip must not blank a card that already has numbers in it. When a
-  // read fails and the previous round had a good answer, the last good windows are
-  // kept and labelled `stale`, with this round's failure message alongside them,
-  // so the reader sees "slightly old numbers, and why" instead of an empty card.
-  // Configuration states (no key, wrong key) are deliberately not carried over.
-  const previous = ctx.quotaCache.value?.providers ?? []
-  for (const [index, provider] of providers.entries()) {
-    if (provider.status !== 'error') continue
-    const before = previous.find((entry) => entry.id === provider.id)
-    if (before === undefined || before.status !== 'ok') continue
-    providers[index] = { ...before, stale: true, message: provider.message, code: provider.code }
+  if (!result.ok) return failure(result, entry.value)
+  const body = result.body
+  const rejected = rejection(body)
+  if (rejected) return rejected
+  if (body.error || body.success === false) return { status: 'unsupported' }
+  const parsed = kind === 'gateway' ? parseGateway(body)
+    : kind === 'kimi-coding' ? parseKimiUsage(body) : parseOpenCodeGo(body)
+  const value = parsedQuota(parsed)
+  if (value.status === 'ok') {
+    entry.path = path
+    value.expiresAt ??= expiresAt(body.subscription?.expires_at ?? body.subscription?.expiresAt ?? body.expires_at ?? body.expiresAt)
   }
-
-  return { providers, fetchedAt: Date.now(), durationMs: Date.now() - startedAt }
+  return value
 }
 
-/**
- * Start (or join) one background revalidation.
- *
- * @param {any} ctx
- * @returns {Promise<any>|undefined} the in-flight promise, for a waiting caller.
- */
-function revalidateQuota(ctx) {
+// Keep each credential's result and request together. Replacing the map drops
+// removed routes immediately. A late response can only update its old entry.
+async function refreshSources(ctx, options) {
   const cache = ctx.quotaCache
-  if (cache.inFlight !== undefined) return cache.inFlight
-  cache.inFlight = fetchQuota(ctx)
-    .then(value => {
-      cache.at = Date.now()
-      cache.value = value
-      return value
-    })
-    .catch(() => cache.value)
-    .finally(() => { cache.inFlight = undefined })
-  return cache.inFlight
+  const sources = await discoverProviders(ctx.host)
+  const next = new Map()
+  for (const source of sources) {
+    const { identity, card, key, adapter } = source
+    const entry = cache.entries.get(identity) ?? { at: 0 }
+    next.set(identity, entry)
+    entry.card = card
+    const check = card.canCheck && options.check === card.id
+    if (!adapter.url) {
+      entry.value = { status: 'local' }
+      continue
+    }
+    if (!key) {
+      entry.value = { status: 'no-key' }
+      continue
+    }
+    if (entry.value?.expiresAt <= Date.now()) entry.value = { status: 'inactive' }
+    if (entry.pending) continue
+    if (!check) {
+      if (adapter.kind === 'gateway' && !entry.path) {
+        entry.value ??= { status: 'local' }
+        continue
+      }
+      if (!options.force && (['inactive', 'unsupported'].includes(entry.value?.status) ||
+          Date.now() - entry.at < QUOTA_FRESH_MS)) continue
+    }
+    if (check) entry.value = undefined
+    entry.pending = fetchProvider(source, entry)
+      .catch(() => ({ status: 'unavailable' }))
+      .then(value => {
+        entry.value = value
+        entry.at = Date.now()
+        entry.pending = undefined
+      })
+  }
+  cache.entries = next
 }
 
-/**
- * The provider quota snapshot.
- *
- * The contract is "answer now": a cached snapshot is always returned as-is
- * (`refreshing` says whether a fresh one is on the way), and only a caller that
- * asks to wait pays the provider round trip. That is what keeps a panel open
- * instant once anything has been fetched — including right after boot, because
- * activation warms this cache.
- *
- * @param {any} ctx
- * @param {{ force?: boolean, wait?: boolean }} [options]
- *   `force` ignores freshness, `wait` blocks until the providers answer.
- * @returns {Promise<{ providers: any[], fetchedAt: number, durationMs?: number, refreshing: boolean }>}
- */
+/** Re-read the configured routes and credential identities even on cache hits.
+ * Serialize only discovery, so slow upstreams cannot delay an account switch. */
 async function collectQuota(ctx, options = {}) {
-  const { quotaCache } = ctx
-  const age = Date.now() - quotaCache.at
-  const fresh = quotaCache.value !== undefined && age < QUOTA_FRESH_MS
-  if (!options.force && fresh) return { ...quotaCache.value, refreshing: false }
-  if (quotaCache.value === undefined || options.wait === true) {
-    // Nothing to show yet, or the caller asked to wait: pay the round trip.
-    const pending = revalidateQuota(ctx)
-    if (pending !== undefined) await pending
-    const value = quotaCache.value ?? { providers: [], fetchedAt: Date.now(), durationMs: 0 }
-    return { ...value, refreshing: quotaCache.inFlight !== undefined }
+  const startedAt = Date.now()
+  const cache = ctx.quotaCache
+  const discovery = cache.discovery.then(() => refreshSources(ctx, options))
+  cache.discovery = discovery.catch(() => { cache.entries.clear() })
+  await discovery
+  const entries = [...cache.entries.values()]
+  if (options.wait || (!options.async && entries.some(entry => !entry.value))) {
+    await Promise.all(entries.map(entry => entry.pending))
   }
-  // Stale but usable: hand back what we have and refresh behind the response.
-  revalidateQuota(ctx)
-  return { ...quotaCache.value, refreshing: true }
+  const current = [...cache.entries.values()]
+  return {
+    providers: current.map(entry => ({
+      ...entry.card, windows: [], extras: [], ...(entry.value ?? { status: 'loading' }),
+    })),
+    fetchedAt: Math.max(0, ...current.map(entry => entry.at)) || Date.now(),
+    durationMs: Date.now() - startedAt,
+    refreshing: current.some(entry => !!entry.pending),
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -971,8 +910,8 @@ async function handleReport(ctx, request) {
       usage,
       quota,
     })
-  } catch (error) {
-    return json({ ok: false, code: 'INTERNAL', message: String(error?.message ?? error) })
+  } catch {
+    return json({ ok: false, code: 'INTERNAL', message: '暂时无法读取用量报告。' })
   }
 }
 
@@ -1003,6 +942,8 @@ async function handleUsage(ctx, request) {
  *
  * `x-usage-force: 1` revalidates synchronously (the panel's Refresh button);
  * a plain GET answers from cache and revalidates in the background.
+ * The panel also sends x-usage-async to receive individual updates as they
+ * arrive. x-usage-check names one configured gateway for an opt-in check.
  *
  * @param {any} ctx
  * @param {Request} request
@@ -1011,10 +952,14 @@ async function handleUsage(ctx, request) {
 async function handleQuota(ctx, request) {
   const force = request.headers.get('x-usage-force') === '1'
   try {
-    const quota = await collectQuota(ctx, { force, wait: force })
+    const background = request.headers.get('x-usage-async') === '1'
+    const check = request.headers.get('x-usage-check')
+    const quota = await collectQuota(ctx, {
+      force, wait: force && !background, async: background, check: check ? decodeURIComponent(check) : undefined,
+    })
     return json({ ok: true, generatedAt: Date.now(), quota })
-  } catch (error) {
-    return json({ ok: false, code: 'INTERNAL', message: String(error?.message ?? error) })
+  } catch {
+    return json({ ok: false, code: 'INTERNAL', message: '暂时无法读取服务配置。' })
   }
 }
 
@@ -1072,7 +1017,7 @@ export function apply(host, config = {}) {
         /* a warm-up failure is not a request failure */
       }
       try {
-        if (!stopped) await collectQuota(ctx, { force: true, wait: true })
+        if (!stopped) await collectQuota(ctx, { async: true })
       } catch {
         /* ditto */
       }
@@ -1083,7 +1028,7 @@ export function apply(host, config = {}) {
     // No timer may hold the Host process open on its own.
     if (typeof initial.unref === 'function') initial.unref()
     const quota = setInterval(() => {
-      if (!stopped) void revalidateQuota(ctx)
+      if (!stopped) void collectQuota(ctx, { async: true }).catch(() => {})
     }, QUOTA_BACKGROUND_MS)
     if (typeof quota.unref === 'function') quota.unref()
     // The ledger's own cadence, independent of the provider cadence: usage is a

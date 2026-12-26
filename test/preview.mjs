@@ -23,7 +23,7 @@ const clientModule = loaded.factory((name) => {
   if (name === 'react') return react
   throw new Error(`unexpected require: ${name}`)
 })
-const { Activity, SelectionDetail, StatStrip, dateKey, addDays } = clientModule.__internals
+const { Activity, SelectionDetail, StatStrip, Quota, dateKey, addDays } = clientModule.__internals
 
 const cssStart = source.indexOf('const CSS = `') + 'const CSS = `'.length
 const cssEnd = source.indexOf('`\n', cssStart)
@@ -143,45 +143,26 @@ const daily = toHtml(Activity({ days, grain: 'day', onGrain: () => {}, selected:
 const weekly = toHtml(Activity({ days, grain: 'week', onGrain: () => {}, selected: { grain: 'week', key: '2026-10-19' }, onSelect: () => {} }))
 const detail = toHtml(SelectionDetail({ grain: 'day', point: todayBucket.date, bucket: todayBucket }))
 
-const quota = `
-<div class="dsu-section" id="quota">
-  <div class="dsu-colHead">
-    <div class="dsu-colTitle">
-      <h3 class="dsu-cardTitle">API 额度</h3>
-      <span class="dsu-hint">额度与刷新时间来自各提供方的官方接口。</span>
-    </div>
-    <span class="dsu-pill dsu-pillOk">正常</span>
-  </div>
-  <div class="dsu-providerGrid">
-    <div class="dsu-card">
-      <div class="dsu-colHead">
-        <div class="dsu-colTitle"><h3 class="dsu-cardTitle">kimi-coding</h3><span class="dsu-hint">刚刚读取</span></div>
-        <span class="dsu-pill dsu-pillPlan">月度套餐</span>
-      </div>
-      <div class="dsu-window">
-        <div class="dsu-windowTop"><span class="dsu-windowName">5 小时</span><span class="dsu-windowValue">44%</span></div>
-        <div class="dsu-bar"><span class="dsu-barFill" style="width:44%"></span></div>
-        <div class="dsu-windowFoot"><span>已用 0.44 / 上限 1.00</span><span>2 小时后刷新</span></div>
-      </div>
-      <div class="dsu-window">
-        <div class="dsu-windowTop"><span class="dsu-windowName">月度</span><span class="dsu-windowValue">63.5%</span></div>
-        <div class="dsu-bar"><span class="dsu-barFill" style="width:63.5%"></span></div>
-        <div class="dsu-windowFoot"><span>已用 31.75 / 上限 50.00</span><span>12 天后刷新</span></div>
-      </div>
-    </div>
-    <div class="dsu-card">
-      <div class="dsu-colHead">
-        <div class="dsu-colTitle"><h3 class="dsu-cardTitle">opencode-go</h3><span class="dsu-hint">上次成功的数据</span></div>
-        <span class="dsu-pill dsu-pillMuted">未配置密钥</span>
-      </div>
-      <div class="dsu-window">
-        <div class="dsu-windowTop"><span class="dsu-windowName">滚动窗口</span><span class="dsu-windowValue">5%</span></div>
-        <div class="dsu-bar"><span class="dsu-barFill" style="width:5%"></span></div>
-        <div class="dsu-windowFoot"><span>已用 0.05</span><span>提供方未给出刷新时间</span></div>
-      </div>
-    </div>
-  </div>
-</div>`
+const providers = [
+  {
+    id: 'kimi-coding', name: 'kimi-coding', displayName: 'Kimi for Coding', status: 'ok',
+    windows: [
+      { id: '5h', label: '五小时窗口', unit: 'percent', used: 0.44, resetAt: Date.now() + 7200000 },
+      { id: 'monthTotal', label: '本计费周期', unit: 'percent', used: 0.635 },
+    ],
+  },
+  { id: 'custom', name: 'custom', displayName: '自定义服务', status: 'local', canCheck: true },
+  { id: 'step', name: 'step', displayName: 'Step Plan', status: 'local', dashboard: 'step-plan' },
+  { id: 'opencode-go', name: 'OpenCode Go', status: 'inactive', code: 'AUTH' },
+]
+const quota = toHtml(Quota({
+  state: { status: 'ready', body: { quota: { providers } } },
+  usage: {
+    available: true, today: todayBucket,
+    totals: { providers: { 'kimi-coding': totals, custom: { total: 14350 } } },
+  },
+  now: Date.now(),
+}))
 
 const page = (theme) => `<!doctype html>
 <html lang="zh-CN" data-theme="${theme}">
@@ -241,7 +222,7 @@ ${CSS}
     </div>
     <div class="dsu-section" id="week"><h2 class="dsu-h2">每周</h2>${weekly}</div>
     ${detail}
-    ${quota}
+    <div id="quota">${quota}</div>
   </div>
 </div>
 </body>
