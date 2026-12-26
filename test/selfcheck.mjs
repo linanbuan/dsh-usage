@@ -524,6 +524,21 @@ storeA.put('session-2', [attempt(0, 100)]);
 const firstLedger = emptyLedger();
 const firstSync = await syncLedger(storeA, firstLedger);
 const firstView = ledgerView(firstLedger);
+{
+  const before = JSON.stringify(firstLedger);
+  for (const list of [async () => { throw new Error('offline') }, async () => [undefined]]) {
+    const result = await syncLedger({ list }, firstLedger);
+    check('ledger: failed or invalid listing leaves every row untouched',
+      result.incomplete && result.gone === 0 && result.warnings.length === 1 && JSON.stringify(firstLedger) === before);
+  }
+  const store = fakePersistence().put('session-tail', [attempt(0, 2), attempt(1, 3), attempt(2, 5)]);
+  const partial = emptyLedger();
+  await syncLedger(store, partial, { maxEventsPerSession: 1 });
+  await syncLedger(store, partial, { maxEventsPerSession: 1 });
+  check('ledger: a capped scan resumes on an unchanged revision', ledgerView(partial).totals.total === 5);
+  await syncLedger(store, partial, { beforeDelete: ['session-tail'], maxEventsPerSession: 1 });
+  check('ledger: final accounting drains the tail', ledgerView(partial).totals.total === 10);
+}
 check('ledger: bootstrap folds every session once', firstView.totals.total === 160, String(firstView.totals.total));
 check('ledger: rows are keyed by session id', Object.keys(firstLedger.sessions).sort().join(',') === 'session-1,session-2');
 check('ledger: bootstrap leaves nothing gone', firstView.live.sessions === 2 && firstSync.gone === 0, JSON.stringify(firstSync));
@@ -793,6 +808,62 @@ const legacyLedgerPath = join(inheritHome, '.dsh', 'usage-ledger', 'ledger.json'
 const canonicalLedgerPath = join(inheritRoot, 'localappdata', 'dsh-usage', 'ledger.json');
 const importRecordPath = resolveImportRecordPath(canonicalLedgerPath);
 const ledgerFs = await import('node:fs');
+{
+  const priorPath = process.env.DSH_USAGE_LEDGER;
+  const file = join(LEDGER_DIR, 'pre-delete', 'ledger.json');
+  process.env.DSH_USAGE_LEDGER = file;
+  const store = fakePersistence().put('session-keep', [attempt(0, 100)]).put('session-drop', [attempt(0, 10)]);
+  const api = {};
+  const stops = [];
+  host.apply({
+    get: (name) => name === 'sessionPersistence' ? store : undefined,
+    provide: (name, value) => { api[name] = value },
+    effect: (create) => stops.push(create()),
+    connection: { fetch: { register(route) { api[route.path] = route.fetch; return () => {} } } },
+  });
+  const refresh = () => api['/api/usage/usage'](new Request('http://localhost/api/usage/usage', { headers: { 'x-usage-force': '1' } }));
+  const saved = () => ledgerView(loadLedgerFile(file).ledger);
+  const svc = api.dshUsageLedger;
+  await refresh();
+  const list = store.list;
+  let unblock;
+  let entered;
+  const listing = new Promise((resolve) => { entered = resolve });
+  store.list = async () => {
+    const old = await list();
+    entered();
+    await new Promise((resolve) => { unblock = resolve });
+    return old;
+  };
+  const background = refresh();
+  await listing;
+  store.append('session-drop', [attempt(1, 20)]);
+  store.put('session-new', [attempt(0, 5)]);
+  const pending = svc.beforeDelete(['session-drop', 'session-new']);
+  store.list = list;
+  unblock();
+  await Promise.all([background, pending]);
+  check('ledger: deletion queues behind a stale scan and credits a new session too', saved().totals.total === 135);
+  check('ledger: targeted reads leave unrelated rows live', saved().live.sessions === 3);
+  await svc.beforeDelete(['session-drop']);
+  check('ledger: a cancelled deletion and retry cannot duplicate credit', saved().live.total === 135);
+  store.drop('session-drop');
+  await svc.afterDelete(['session-drop']);
+  check('ledger: post-delete acknowledgement only changes the live subtotal',
+    saved().totals.total === 135 && saved().live.total === 105);
+  const rejected = (promise) => promise.then(() => false, () => true);
+  check('ledger: missing target refuses deletion', await rejected(svc.beforeDelete(['session-missing'])));
+  store.append('session-new', [attempt(1, 7)]);
+  ledgerFs.mkdirSync(file + '.tmp');
+  check('ledger: write failure refuses deletion', await rejected(svc.beforeDelete(['session-new'])) && saved().totals.total === 135);
+  ledgerFs.rmdirSync(file + '.tmp');
+  await svc.beforeDelete(['session-new']);
+  check('ledger: failed save can be retried exactly once', saved().totals.total === 142);
+  store.append('session-new', [attempt(4, 11)]);
+  check('ledger: discontinuous log refuses deletion', await rejected(svc.beforeDelete(['session-new'])) && saved().totals.total === 142);
+  for (const stop of stops.reverse()) await stop();
+  process.env.DSH_USAGE_LEDGER = priorPath;
+}
 
 /** One stored (JSON) day bucket: enough shape for ledgerView to fold it. */
 const fixtureDay = (date, total) => {

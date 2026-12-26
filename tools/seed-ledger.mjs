@@ -126,28 +126,16 @@ function fileRevision(identity) {
 
 function listRoot(root) {
   const artifacts = []
-  let projects
-  try {
-    projects = readdirSync(root)
-  } catch {
-    return artifacts
-  }
-  for (const project of projects) {
-    let names
-    try {
-      names = readdirSync(join(root, project))
-    } catch {
-      continue
-    }
-    for (const name of names) {
+  // An unreadable root or subtree cannot establish that a session was deleted.
+  // Abort the offline scan before it can persist a partial inventory.
+  for (const projectEntry of readdirSync(root, { withFileTypes: true })) {
+    if (!projectEntry.isDirectory()) continue
+    const project = projectEntry.name
+    for (const entry of readdirSync(join(root, project), { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const name = entry.name
       const directory = join(root, project, name)
-      let entries
-      try {
-        if (!statSync(directory).isDirectory()) continue
-        entries = readdirSync(directory)
-      } catch {
-        continue
-      }
+      const entries = readdirSync(directory)
       /** Highest format generation wins, which is the Host's own rule. */
       let chosen
       let version = -1

@@ -2,9 +2,9 @@
 
 [中文](README.md) | [English](README.en.md)
 
-**1.7.0 · DeepSeek Harness 0.4.0-alpha.1**
+**1.7.1 · DeepSeek Harness 0.4.0-alpha.1**
 
-Each host mount has separate ledger views, provider responses and in-flight requests. Reloading starts from the on-disk ledger and current credentials.
+A failed session listing preserves the last valid counts. With Archive Manager 2.1.1, pending usage is saved before deletion. A failed save leaves the session in place.
 
 > A **Usage** page inside the DeepSeek Harness (DSH) settings panel: token usage and
 > cache hits for today and all time, a six-month heatmap, and the quotas and reset
@@ -141,6 +141,7 @@ that contribution has been read. Therefore:
   all; one that moved is read from its recorded offset;
 - **an anomaly only warns.** A shorter log, a reordered one, or an unreadable one is skipped
   with a warning in the panel's footer — the credit already given never goes back;
+- **Final accounting**. Integrations using `dshUsageLedger` wait for pending events to reach disk. Manual file removal and tools that bypass the service retain only previously synced usage.
 - **it syncs every 10 minutes** (configurable through `syncIntervalMs`, floor 60 seconds),
   and the panel's Refresh advances it immediately;
 - writes are temp-file-plus-rename with a `.bak` copy, and two windows sharing one home are

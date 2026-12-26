@@ -45,6 +45,8 @@ import {
   ledgerView,
   loadLedgerWithInheritance,
   localDateKey,
+  markDeleted,
+  normalizeLedger,
   resolveLedgerPath,
   saveLedgerMerged,
   syncLedger,
@@ -178,9 +180,64 @@ function createRuntime(host) {
     get credentials() { return host.get('credentials') },
     ledgerRuntime: {
       path: undefined, ledger: undefined, warnings: [], syncedAt: 0,
-      inFlight: undefined, last: undefined, view: { at: -1, value: undefined },
+      inFlight: undefined, tail: Promise.resolve(), last: undefined, view: { at: -1, value: undefined },
     },
     quotaCache: { at: 0, value: undefined, inFlight: undefined },
+  }
+}
+
+// A deletion queued during a periodic scan must read again after that scan.
+// Joining it could miss the very last append.
+function queueLedger(runtime, task) {
+  const run = runtime.tail.then(task)
+  runtime.tail = run.catch(() => {})
+  return run
+}
+
+function loadRuntime(runtime) {
+  if (runtime.ledger !== undefined) return
+  runtime.path = resolveLedgerPath()
+  const loaded = loadLedgerWithInheritance(runtime.path)
+  runtime.ledger = loaded.ledger
+  runtime.warnings = loaded.warnings.slice()
+}
+
+function commitLedger(runtime, ledger) {
+  runtime.ledger = saveLedgerMerged(runtime.path, ledger)
+  runtime.view.at = -1
+}
+
+/** Local Cordis service. Callers hold the session stable until removal. */
+function deletionAccounting(ctx) {
+  const runtime = ctx.ledgerRuntime
+  return {
+    beforeDelete(ids) {
+      return queueLedger(runtime, async () => {
+        if (!Array.isArray(ids) || !ids.length || ids.some((id) => typeof id !== 'string' || !id)) {
+          throw new Error('未指定待记账的会话')
+        }
+        const persistence = ctx.persistence
+        if (!persistence) throw new Error('会话存储不可用')
+        loadRuntime(runtime)
+        const next = normalizeLedger(runtime.ledger)
+        const result = await syncLedger(persistence, next, { beforeDelete: ids })
+        if (result.warnings.length || result.read !== new Set(ids).size) {
+          runtime.warnings = runtime.warnings.concat(result.warnings).slice(-20)
+          runtime.view.at = -1
+          throw new Error('无法完整读取待删除会话的用量，请稍后重试')
+        }
+        // A rejected write must abort the caller's deletion.
+        commitLedger(runtime, next)
+      })
+    },
+    afterDelete(ids) {
+      return queueLedger(runtime, () => {
+        loadRuntime(runtime)
+        const next = normalizeLedger(runtime.ledger)
+        markDeleted(next, ids)
+        commitLedger(runtime, next)
+      })
+    },
   }
 }
 
@@ -197,27 +254,24 @@ function createRuntime(host) {
  */
 function ensureLedgerSynced(ledgerRuntime, persistence) {
   if (ledgerRuntime.inFlight !== undefined) return ledgerRuntime.inFlight
-  const run = (async () => {
-    if (ledgerRuntime.path === undefined) ledgerRuntime.path = resolveLedgerPath()
-    if (ledgerRuntime.ledger === undefined) {
-      // First load of this process: pick up the ledger this install inherits.
-      // Worth doing synchronously before the first sync, because the imported
-      // rows also carry each session's consumed offset — syncing without them
-      // would re-read (and re-credit) logs the old install had already folded.
-      const loaded = loadLedgerWithInheritance(ledgerRuntime.path)
-      ledgerRuntime.ledger = loaded.ledger
-      ledgerRuntime.warnings = loaded.warnings.slice()
-    }
+  const run = queueLedger(ledgerRuntime, async () => {
+    loadRuntime(ledgerRuntime)
     const ledger = ledgerRuntime.ledger
     const result = await syncLedger(persistence, ledger)
     ledgerRuntime.last = result
     ledgerRuntime.warnings = ledgerRuntime.warnings.concat(result.warnings).slice(-20)
+    if (result.incomplete) {
+      ledgerRuntime.view.at = -1
+      return ledger
+    }
     // Merge with whatever another Host process wrote rather than overwriting it:
     // two windows sharing one home must never rewind each other's position.
-    ledgerRuntime.ledger = saveLedgerMerged(ledgerRuntime.path, ledger)
+    ledgerRuntime.dirty = true
+    commitLedger(ledgerRuntime, ledger)
+    ledgerRuntime.dirty = false
     ledgerRuntime.syncedAt = Date.now()
     return ledgerRuntime.ledger
-  })().finally(() => {
+  }).finally(() => {
     if (ledgerRuntime.inFlight === run) ledgerRuntime.inFlight = undefined
   })
   ledgerRuntime.inFlight = run
@@ -978,6 +1032,7 @@ async function handleQuota(ctx, request) {
 export function apply(host, config = {}) {
   const ctx = createRuntime(host)
   const { ledgerRuntime } = ctx
+  host.provide?.('dshUsageLedger', deletionAccounting(ctx))
   const configured = config?.syncIntervalMs
   const syncIntervalMs =
     typeof configured === 'number' && Number.isFinite(configured) && configured >= LEDGER_SYNC_MIN_MS
@@ -1043,7 +1098,7 @@ export function apply(host, config = {}) {
       clearInterval(quota)
       clearInterval(ledger)
       // A shutdown must not drop the tick that just landed in memory.
-      if (ledgerRuntime.ledger !== undefined && ledgerRuntime.path !== undefined) {
+      if (ledgerRuntime.dirty && ledgerRuntime.ledger !== undefined && ledgerRuntime.path !== undefined) {
         try {
           ledgerRuntime.ledger = saveLedgerMerged(ledgerRuntime.path, ledgerRuntime.ledger)
         } catch {
