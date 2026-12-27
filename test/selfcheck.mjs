@@ -1439,16 +1439,19 @@ try {
   clientThrew = error;
 }
 check('client apply() does not throw without a locale service', clientThrew === undefined, clientThrew?.stack);
-check('injected into settings.section', injections.join(',') === 'settings.section', injections.join(','));
-check('registered exactly one section', registrations.length === 1, String(registrations.length));
+check('register section and native navigation icon', injections.join(',') === 'settings.section,settings.section.icon', injections.join(','));
+check('one section and one icon', registrations.length === 2, String(registrations.length));
 const entry = registrations[0];
 check("section id is 'usage'", entry?.options?.id === 'usage', String(entry?.options?.id));
 check('order 25 (below Agent 预设 at 20)', entry?.options?.order === 25, String(entry?.options?.order));
 check('label is a thunk (re-read on locale change)', typeof entry?.options?.label === 'function');
 const label = entry.options.label();
-check('label renders an element', label !== null && typeof label === 'object' && label.tag === 'span', JSON.stringify(label)?.slice(0, 120));
-check('label carries its own glyph', label?.props?.children?.[0]?.tag === 'svg');
-check('label carries the nav text', label?.props?.children?.[1]?.props?.children?.length > 0, JSON.stringify(label?.props?.children?.[1]));
+check('nav label contains only text', typeof label === 'string' && label.length > 0);
+const navIcon = registrations.find(r => r.options.name === 'settings.section.icon');
+check('icon belongs to usage', navIcon?.options.id === entry.options.id);
+const glyph = navIcon.component({size: 19, active: true});
+check('native icon follows shell size and theme', glyph.tag === 'svg' && glyph.props.width === 19 && glyph.props.height === 19 && glyph.props.stroke === 'currentColor');
+check('no fallback selector', !source.includes('button:has(.dsu-navItem)'));
 check('component is a function', typeof entry.component === 'function');
 
 // Contract tripwire: the host labels a kept card `stale`, so the browser half has

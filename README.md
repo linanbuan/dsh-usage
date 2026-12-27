@@ -2,7 +2,7 @@
 
 [中文](README.md) | [English](README.en.md)
 
-**1.8.0 · DeepSeek Harness 0.4.0-alpha.1**
+**1.8.1 · DeepSeek Harness 0.4.0-rc.1**
 
 自动发现 DSH 已启用的服务。未接入额度接口的服务也能查看本机用量，失效订阅会暂停查询。
 
@@ -14,7 +14,7 @@
 
 ![用量面板](docs/panel-light.png)
 
-插件注册在 `settings.section`，名为「用量」，排在 **Agent 预设** 下面，图标为自绘的三柱折线。
+插件注册在 `settings.section`，名为「用量」，通过同名的 `settings.section.icon` 注册柱状图，颜色跟随主题。
 
 ## 历史版本 1.6.0
 
@@ -253,7 +253,7 @@ node test/preview.mjs        # 写出 .local/preview/{light,dark}.html，浏览�
 
 ## 致谢
 
-设置左栏「自己画图标并让 shell 的兜底图标让位」这一手法，与 MIT 许可的
+早期版本的设置栏图标方案，与 MIT 许可的
 [`commandcode-dash`](https://github.com/Momonaka/commandcode-dash) 采用的是同一思路。
 
 ## License

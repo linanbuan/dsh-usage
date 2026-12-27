@@ -1820,43 +1820,18 @@ window.__ModuleLoader__.load({
     // Navigation chrome
     // -----------------------------------------------------------------------
 
-    /**
-     * The settings-nav row for this section.
-     *
-     * The shell picks a nav glyph from the section id (`account`, `models`,
-     * `agent-presets`, `plugins`, and a settings gear for anything else) and a
-     * `settings.section` registration carries no icon option, so an unknown id
-     * can only ever draw that gear. The one verbatim seat is the registered
-     * label, which the shell renders inside the nav row, so the glyph rides
-     * here instead and the stylesheet retires the fallback beside it.
-     *
-     * The glyph is inlined rather than shipped as a file: the browser half is
-     * not built, so nothing carries an `.svg` to the page. `currentColor` makes
-     * it follow the rail's own text colour in either theme.
-     *
-     * @returns {ReturnType<typeof h>}
-     */
-    function navLabel() {
-      const glyph = h(
-        'svg',
-        {
-          className: 'dsu-navIcon',
-          viewBox: '0 0 16 16',
-          width: 16,
-          height: 16,
-          fill: 'none',
-          stroke: 'currentColor',
-          strokeWidth: 1.4,
-          strokeLinecap: 'round',
-          strokeLinejoin: 'round',
-          'aria-hidden': 'true',
-          focusable: 'false',
-        },
-        h('rect', { x: 2.3, y: 9.1, width: 2.7, height: 4.5, rx: 1.2 }),
-        h('rect', { x: 6.65, y: 6.1, width: 2.7, height: 7.5, rx: 1.2 }),
-        h('rect', { x: 11.0, y: 2.9, width: 2.7, height: 10.7, rx: 1.2 }),
+    function UsageIcon({ size = 18 }) {
+      return h('svg', {
+        width: size, height: size, viewBox: '0 0 24 24', fill: 'none',
+        stroke: 'currentColor', strokeWidth: 1.85, strokeLinecap: 'round', strokeLinejoin: 'round',
+        'aria-hidden': true, focusable: false,
+      },
+        h('path', { d: 'M3.5 3.5v15a2 2 0 0 0 2 2h15M8 16v-4m5 4V5m5 11V9' }),
       )
-      return h('span', { className: 'dsu-navItem' }, glyph, h('span', { className: 'dsu-navText' }, tr('nav')))
+    }
+
+    function navLabel() {
+      return tr('nav')
     }
 
     // -----------------------------------------------------------------------
@@ -1993,12 +1968,7 @@ window.__ModuleLoader__.load({
 .dsu-foot{margin:0;font-size:11px;line-height:17px;color:var(--dsw-alias-label-secondary,currentColor);opacity:.75}
 .dsu-skel{height:16px;border-radius:8px;background:var(--dsw-alias-bg-layer-1,rgba(128,128,128,.16))}
 .dsu-skelShort{width:55%}
-.dsu-navItem{display:inline-flex;align-items:center;gap:8px;min-width:0}
-.dsu-navText{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dsu-navIcon{flex:none;width:16px;height:16px}
-/* The nav row belongs to the shell, which draws its own fallback glyph from the
-   section id; it steps aside while the label beside it carries ours. */
-button:has(.dsu-navItem)>svg{display:none}
+
 `
 
     /** Stylesheet identity used to install the plugin's CSS exactly once. */
@@ -2050,6 +2020,9 @@ button:has(.dsu-navItem)>svg{display:none}
           { name: 'settings.section', id: SECTION_ID, order: 25, label: navLabel },
           UsageSection,
         ),
+      )
+      ctx.slots.inject('settings.section.icon', () =>
+        ctx.slots.register({ name: 'settings.section.icon', id: SECTION_ID }, UsageIcon),
       )
     }
 

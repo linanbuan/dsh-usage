@@ -2,7 +2,7 @@
 
 [中文](README.md) | [English](README.en.md)
 
-**1.8.0 · DeepSeek Harness 0.4.0-alpha.1**
+**1.8.1 · DeepSeek Harness 0.4.0-rc.1**
 
 Usage discovers enabled DSH providers, shows local totals even without a quota API, and pauses checks for inactive subscriptions.
 
@@ -15,8 +15,7 @@ A failed session listing preserves the last valid counts. With Archive Manager 2
 
 ![Usage panel](docs/panel-light.png)
 
-The plugin registers one `settings.section` named 用量 (Usage), placed directly below
-**Agent 预设** (Agent presets), with its own hand-drawn bar-chart glyph.
+The plugin registers one `settings.section` named 用量 (Usage), with a theme-aware bar chart registered through `settings.section.icon`.
 
 ## Previous release (1.6.0)
 
@@ -298,8 +297,7 @@ them is a sample laid out with the same classes).
 
 ## Credits
 
-The technique of drawing one's own glyph in the settings rail and retiring the shell's
-fallback icon follows the same approach as the MIT-licensed
+Earlier releases followed the same approach as the MIT-licensed
 [`commandcode-dash`](https://github.com/Momonaka/commandcode-dash).
 
 ## License
